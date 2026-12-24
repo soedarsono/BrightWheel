@@ -32,7 +32,19 @@ Run `.\package.ps1` with NSIS 3.13 on PATH, or pass `-MakeNSIS 'C:\path\to\maken
 
 ## Implementation notes
 
-- **Brightness** — Win32 messages and direct LCD requests. A full wheel step is 120 units. Scrolling down at 0% for one second and at least three steps opens the power menu.
+The read-only `--displays` option reports the laptop brightness interface and physical monitors exposing DDC/CI brightness. BrightWheel checks hardware after a display change or resume. Display choices apply to the current session.
+
+- **Brightness** — Direct LCD requests for laptop panels and the Windows Monitor Configuration API for compatible external monitors. BrightWheel maps each monitor's hardware range to 0–100%. Scrolling down at 0% for one second and at least three wheel steps opens the power menu.
 - **Flux** — A desktop color matrix follows the [local schedule](../README.md#flux-mode). The app checks for competing filters and restores its own tint on exit.
 - **Memory** — A one-shot timer trims the working set after 8 seconds at launch or 30 seconds idle after interaction. Measure private resident bytes separately from committed bytes.
 - **Settings** — `HKCU\Software\BrightWheel` stores step size and Flux. The current user's Run key handles startup.
+
+## Sign a release
+
+Use a publicly trusted code-signing certificate with its private key accessible to SignTool in the current user's Personal store. Put Windows SDK SignTool on PATH. Supply the certificate thumbprint and your issuer's RFC 3161 timestamp URL.
+
+```powershell
+.\package.ps1 -CertificateThumbprint $thumbprint -TimestampUrl $timestampUrl
+```
+
+Packaging signs and timestamps the app, uninstaller and installer with SHA-256, verifies each signature and embeds the signed uninstaller in setup. Windows uses the signature to verify the publisher and file integrity. SmartScreen also considers reputation. [Microsoft SignTool reference](https://learn.microsoft.com/en-us/windows/win32/seccrypto/signtool)

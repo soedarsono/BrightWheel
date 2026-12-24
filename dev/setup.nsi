@@ -79,7 +79,11 @@ Section "Install"
   IfErrors failed
   File /oname=${APP}.exe "BrightWheel.exe"
   File "LICENSE"
-  WriteUninstaller "$INSTDIR\Uninstall.exe"
+  !ifdef PACKAGED_UNINSTALLER
+    File "Uninstall.exe"
+  !else
+    WriteUninstaller "$INSTDIR\Uninstall.exe"
+  !endif
   IfErrors failed
   CreateShortcut "$SMPROGRAMS\${APP}.lnk" "$INSTDIR\${APP}.exe" "" "$INSTDIR\${APP}.exe" 0
   WriteRegStr HKCU "${ARP}" "DisplayName" "${APP}"
@@ -101,6 +105,7 @@ Section "Install"
 SectionEnd
 !endif
 
+!ifndef PACKAGED_UNINSTALLER
 Section "Uninstall"
   SetShellVarContext current
   SetRegView 64
@@ -136,3 +141,4 @@ Section "Uninstall"
     Quit
   done:
 SectionEnd
+!endif

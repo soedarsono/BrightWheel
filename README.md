@@ -27,13 +27,15 @@ Right-click for More
 | [**Install.exe**](https://github.com/soedarsono/BrightWheel/raw/refs/heads/main/Install.exe) | Install or update BrightWheel. Look for the sun in the system tray. |
 | [**Uninstall.exe**](https://github.com/soedarsono/BrightWheel/raw/refs/heads/main/Uninstall.exe) | Confirm removal of the app and saved settings. |
 
-No extraction or admin rights needed. The files are unsigned, so Windows may show a warning. Brightness control requires a compatible built-in display.
+The installer runs under your Windows account. These downloads are unsigned, so Windows may show **Unknown publisher**.
+
+BrightWheel uses your laptop's own screen by default. On a desktop, it selects the first monitor that reports adjustable brightness. Right-click → **Brightness display** to switch monitors or detect displays again. For external monitors, enable **DDC/CI** in the monitor's own menu if available. The monitor, driver and connection must support brightness control.
 
 ## Low-RAM design
 
 BrightWheel uses native C++ and responds to Windows events instead of polling the display. It releases resident pages when idle and stays responsive.
 
-At idle, BrightWheel uses **less than 0.15 MB** of private resident RAM, <1/50 of what early versions. Results may vary.
+On one Windows 11 laptop, this build used **0.30 MiB of private resident RAM** in an idle sample. Private committed memory was 4.76 MiB. Results vary.
 
 ## Flux mode
 
