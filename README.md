@@ -15,8 +15,10 @@
   <a href="https://x.com/soedarsono_aj"><img src="dev/assets/x.svg" alt="X: @soedarsono_aj"></a>
 </p>
 
-Hover over the Sun! Scroll (or "zoom" with touchpad) to change brightness! 
-Right-click for Flux, etc.
+1. Hover over the Sun! 
+2. Scroll (or two-fingers) to change brightness!
+
+Right-click for More
 
 ## Install or uninstall
 
