@@ -440,7 +440,7 @@ HMENU build(int page){
   AppendMenuW(m,MF_SEPARATOR,0,nullptr);
   add(20,L"Start with Windows",starts()?MF_CHECKED:0);
   add(23,!flux?L"Flux mode":paused?L"Flux mode (paused)":k>0?L"Flux mode (warm)":k<0?L"Flux mode (cool)":L"Flux mode (daylight)",flux?MF_CHECKED:0);
-  add(22,L"Exit");
+  add(22,L"Turn OFF BrightWheel");
  }else{
   if(page==1)add(51,L"More\x2026");
   else{add(52,L"Restart\x2026");add(53,L"Shut down\x2026");}
@@ -448,37 +448,40 @@ HMENU build(int page){
  }
  return m;
 }
-// TrackPopupMenuEx runs a nested message loop. Its timer exists only while
-// a power menu is open. Allow a small gap between the tray and menu rows.
-HMENU powerMenu=nullptr;
-RECT powerAnchor={};
-ULONGLONG powerDeadline=0;
-void CALLBACK checkPowerMenu(HWND,UINT,UINT_PTR,DWORD){
- if(!powerMenu)return;
- POINT p={};
- if(GetTickCount64()<powerDeadline && GetCursorPos(&p)){
-  if(PtInRect(&powerAnchor,p))return;
-  RECT row={};
-  for(int i=0;i<GetMenuItemCount(powerMenu);++i){
-   if(GetMenuItemRect(nullptr,powerMenu,i,&row)){
-    InflateRect(&row,5,5);
-    if(PtInRect(&row,p))return;
-   }
-  }
+// TrackPopupMenuEx runs a nested message loop. Watch its input only while open.
+HMENU trackedMenu=nullptr;
+RECT trayAnchor={};
+ULONGLONG powerDeadline=0, outsideSince=0;
+int resumeWheel=0;
+bool overMenu(POINT p){
+ HWND h=WindowFromPoint(p);
+ if(!h || GetWindowThreadProcessId(h,nullptr)!=GetCurrentThreadId())return false;
+ wchar_t cls[16]={};
+ GetClassNameW(h,cls,16);
+ return sameText(cls,L"#32768"); // Includes the open display-picker submenu.
+}
+void CALLBACK checkMenu(HWND,UINT,UINT_PTR,DWORD){
+ if(!trackedMenu)return;
+ POINT p={};bool havePoint=GetCursorPos(&p)!=FALSE;
+ auto now=GetTickCount64();
+ if(powerDeadline){
+  if(now<powerDeadline && havePoint && (PtInRect(&trayAnchor,p)||overMenu(p)))return;
+ }else{
+  if(havePoint && overMenu(p)){outsideSince=0;return;}
+  if(!outsideSince)outsideSince=now;
+  if(now-outsideSince<2500)return;
  }
  EndMenu();
 }
-int resumeWheel=0;
-bool openSettingsMenu=false;
-LRESULT CALLBACK filterPowerInput(int code,WPARAM wp,LPARAM lp){
- if(code==MSGF_MENU && powerMenu){
+LRESULT CALLBACK filterMenuInput(int code,WPARAM wp,LPARAM lp){
+ if(code==MSGF_MENU && trackedMenu){
   auto& msg=*reinterpret_cast<MSG*>(lp);
   if(msg.message==WM_RBUTTONDOWN)return 1;
   if(msg.message==WM_RBUTTONUP || msg.message==WM_MOUSEWHEEL || msg.message==WM_MOUSEHWHEEL){
-   openSettingsMenu=msg.message==WM_RBUTTONUP;
-   if(msg.message==WM_MOUSEWHEEL)resumeWheel=GET_WHEEL_DELTA_WPARAM(msg.wParam);
+   if(powerDeadline && msg.message==WM_MOUSEWHEEL)resumeWheel=GET_WHEEL_DELTA_WPARAM(msg.wParam);
    EndMenu();return 1;
   }
+  if(msg.message==WM_KEYDOWN)outsideSince=0;
  }
  return CallNextHookEx(nullptr,code,wp,lp);
 }
@@ -490,21 +493,18 @@ void popup(int page){
  SetForegroundWindow(owner);
  for(;;){
   HMENU m=build(page);
-  HHOOK filter=nullptr;
-  if(page!=0){
-   resumeWheel=0;openSettingsMenu=false;
-   powerAnchor=r;InflateRect(&powerAnchor,5,5);
-   powerMenu=m;powerDeadline=GetTickCount64()+5000;
-   filter=SetWindowsHookExW(WH_MSGFILTER,filterPowerInput,nullptr,GetCurrentThreadId());
-   if(!filter || !SetTimer(owner,7,100,checkPowerMenu)){
-    if(filter)UnhookWindowsHookEx(filter);
-    powerMenu=nullptr;DestroyMenu(m);break;
-   }
+  trackedMenu=m;resumeWheel=0;outsideSince=0;
+  trayAnchor=r;InflateRect(&trayAnchor,5,5);
+  powerDeadline=page?GetTickCount64()+5000:0;
+  HHOOK filter=SetWindowsHookExW(WH_MSGFILTER,filterMenuInput,nullptr,GetCurrentThreadId());
+  int item=0;
+  if(filter && SetTimer(owner,7,100,checkMenu)){
+   item=TrackPopupMenuEx(m,TPM_RETURNCMD|TPM_NONOTIFY|TPM_CENTERALIGN|TPM_BOTTOMALIGN,(r.left+r.right)/2,r.top-2,owner,nullptr);
+   KillTimer(owner,7);
   }
-  int item=TrackPopupMenuEx(m,TPM_RETURNCMD|TPM_NONOTIFY|TPM_CENTERALIGN|TPM_BOTTOMALIGN|(page==0?TPM_RIGHTBUTTON:0),(r.left+r.right)/2,r.top-2,owner,nullptr);
-  if(filter){powerMenu=nullptr;KillTimer(owner,7);UnhookWindowsHookEx(filter);}
+  trackedMenu=nullptr;
+  if(filter)UnhookWindowsHookEx(filter);
   DestroyMenu(m);
-  if(filter && openSettingsMenu){openSettingsMenu=false;page=0;if(!displaysKnown){discoverDisplays();update(readPanel());}continue;}
   if(item==51){page=2;continue;}
   if(item>=1&&item<=10){
    DWORD value=DWORD(item);

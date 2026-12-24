@@ -250,7 +250,7 @@ pub(super) unsafe fn build_menu(page: usize) -> HMENU {
             },
             checked(u.flux),
         );
-        add(22, "Exit", 0);
+        add(22, "Turn OFF BrightWheel", 0);
     } else {
         if page == 1 {
             add(51, "More…", 0)
@@ -264,38 +264,51 @@ pub(super) unsafe fn build_menu(page: usize) -> HMENU {
 }
 thread_local! {
     static RESUME_WHEEL: Cell<i32> = const { Cell::new(0) };
-    static OPEN_SETTINGS_MENU: Cell<bool> = const { Cell::new(false) };
-    static POWER_MENU: Cell<Option<(HMENU, RECT, u64)>> = const { Cell::new(None) };
+    static OUTSIDE_SINCE: Cell<u64> = const { Cell::new(0) };
+    static TRACKED_MENU: Cell<Option<(RECT, u64)>> = const { Cell::new(None) };
 }
-unsafe extern "system" fn check_power_menu(_: HWND, _: u32, _: usize, _: u32) {
-    let Some((menu, anchor, deadline)) = POWER_MENU.get() else {
+unsafe extern "system" fn check_menu(_: HWND, _: u32, _: usize, _: u32) {
+    let Some((anchor, deadline)) = TRACKED_MENU.get() else {
         return;
     };
     let p = cursor();
-    if GetTickCount64() < deadline {
-        if PtInRect(&anchor, p) != 0 {
+    let h = WindowFromPoint(p);
+    let mut class = [0u16; 16];
+    let over_menu = !h.is_null()
+        && GetWindowThreadProcessId(h, null_mut()) == GetCurrentThreadId()
+        && GetClassNameW(h, class.as_mut_ptr(), 16) == 6
+        && class[..6].iter().copied().eq("#32768".encode_utf16());
+    let now = GetTickCount64();
+    if deadline != 0 {
+        if now < deadline && (over_menu || PtInRect(&anchor, p) != 0) {
             return;
         }
-        for i in 0..GetMenuItemCount(menu) {
-            let mut row = RECT::default();
-            if GetMenuItemRect(null_mut(), menu, i as u32, &mut row) != 0 {
-                InflateRect(&mut row, 5, 5);
-                if PtInRect(&row, p) != 0 {
-                    return;
-                }
-            }
+    } else {
+        if over_menu {
+            OUTSIDE_SINCE.set(0);
+            return;
+        }
+        if OUTSIDE_SINCE.get() == 0 {
+            OUTSIDE_SINCE.set(now);
+        }
+        if now - OUTSIDE_SINCE.get() < 2500 {
+            return;
         }
     }
     EndMenu();
 }
-unsafe extern "system" fn filter_power_input(code: i32, wp: usize, lp: isize) -> isize {
-    if code == MSGF_MENU as i32 && POWER_MENU.get().is_some() {
+unsafe extern "system" fn filter_menu_input(code: i32, wp: usize, lp: isize) -> isize {
+    if code == MSGF_MENU as i32 && TRACKED_MENU.get().is_some() {
         let msg = &*(lp as *const MSG);
         match msg.message {
+            WM_KEYDOWN => OUTSIDE_SINCE.set(0),
             WM_RBUTTONDOWN => return 1,
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_RBUTTONUP => {
-                OPEN_SETTINGS_MENU.set(msg.message == WM_RBUTTONUP);
-                if msg.message == WM_MOUSEWHEEL {
+                if msg.message == WM_MOUSEWHEEL
+                    && TRACKED_MENU
+                        .get()
+                        .is_some_and(|(_, deadline)| deadline != 0)
+                {
                     RESUME_WHEEL.set((msg.wParam >> 16) as i16 as i32);
                 }
                 EndMenu();
@@ -326,53 +339,41 @@ pub(super) unsafe fn popup(mut page: usize) {
     SetForegroundWindow(owner);
     loop {
         let m = build_menu(page);
-        let mut filter = null_mut();
-        if page != 0 {
-            RESUME_WHEEL.set(0);
-            OPEN_SETTINGS_MENU.set(false);
-            let mut anchor = r;
-            InflateRect(&mut anchor, 5, 5);
-            POWER_MENU.set(Some((m, anchor, GetTickCount64() + 5000)));
-            filter = SetWindowsHookExW(
-                WH_MSGFILTER,
-                Some(filter_power_input),
-                null_mut(),
-                GetCurrentThreadId(),
-            );
-            if filter.is_null() || SetTimer(owner, 7, 100, Some(check_power_menu)) == 0 {
-                if !filter.is_null() {
-                    UnhookWindowsHookEx(filter);
-                }
-                POWER_MENU.set(None);
-                DestroyMenu(m);
-                break;
-            }
-        }
-        let item = TrackPopupMenuEx(
-            m,
-            TPM_RETURNCMD
-                | TPM_NONOTIFY
-                | TPM_CENTERALIGN
-                | TPM_BOTTOMALIGN
-                | if page == 0 { TPM_RIGHTBUTTON } else { 0 },
-            (r.left + r.right) / 2,
-            r.top - 2,
-            owner,
-            null(),
-        ) as usize;
-        if page != 0 {
-            POWER_MENU.set(None);
+        RESUME_WHEEL.set(0);
+        OUTSIDE_SINCE.set(0);
+        let mut anchor = r;
+        InflateRect(&mut anchor, 5, 5);
+        TRACKED_MENU.set(Some((
+            anchor,
+            if page == 0 {
+                0
+            } else {
+                GetTickCount64() + 5000
+            },
+        )));
+        let filter = SetWindowsHookExW(
+            WH_MSGFILTER,
+            Some(filter_menu_input),
+            null_mut(),
+            GetCurrentThreadId(),
+        );
+        let mut item = 0;
+        if !filter.is_null() && SetTimer(owner, 7, 100, Some(check_menu)) != 0 {
+            item = TrackPopupMenuEx(
+                m,
+                TPM_RETURNCMD | TPM_NONOTIFY | TPM_CENTERALIGN | TPM_BOTTOMALIGN,
+                (r.left + r.right) / 2,
+                r.top - 2,
+                owner,
+                null(),
+            ) as usize;
             KillTimer(owner, 7);
+        }
+        TRACKED_MENU.set(None);
+        if !filter.is_null() {
             UnhookWindowsHookEx(filter);
         }
         DestroyMenu(m);
-        if !filter.is_null() && OPEN_SETTINGS_MENU.replace(false) {
-            page = 0;
-            if !DISPLAYS.with_borrow(|d| d.known) {
-                detect();
-            }
-            continue;
-        }
         match item {
             51 => {
                 page = 2;

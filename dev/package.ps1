@@ -32,7 +32,7 @@ try {
     & $compiler /V2 /DPACKAGED_UNINSTALLER "$stage\setup.nsi"
     if($LASTEXITCODE){throw 'Could not compile installer'}
     Protect-BrightWheelReleaseFile "$stage\Install.exe"
-    $release='Install.exe','Uninstall.exe','LICENSE'
+    $release='BrightWheel.exe','Install.exe','Uninstall.exe','LICENSE'
     $archive=Join-Path $PSScriptRoot 'BrightWheel.zip'
     Compress-Archive -LiteralPath ($release | ForEach-Object {Join-Path $stage $_}) -DestinationPath $archive -Force
     Get-Item -LiteralPath $archive
