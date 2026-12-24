@@ -20,10 +20,11 @@
 
 Right-click for More
 
-## Install or uninstall
+## Launch, install or uninstall
 
 | Windows 11 x64 | Download, then double-click |
 | --- | --- |
+| [**BrightWheel.exe**](https://github.com/soedarsono/BrightWheel/raw/refs/heads/main/BrightWheel.exe) | Open BrightWheel. Look for the sun by the clock. |
 | [**Install.exe**](https://github.com/soedarsono/BrightWheel/raw/refs/heads/main/Install.exe) | Install or update BrightWheel. Look for the sun in the system tray. |
 | [**Uninstall.exe**](https://github.com/soedarsono/BrightWheel/raw/refs/heads/main/Uninstall.exe) | Confirm removal of the app and saved settings. |
 
