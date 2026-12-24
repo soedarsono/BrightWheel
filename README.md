@@ -7,7 +7,7 @@
 
 <p align="center">
   <strong>Lightweight hover-and-scroll brightness control for Windows 11 x64</strong><br>
-  <em>Likely trivial to code-adapt for other simple usecase</em>
+  <em>The code should be easy to adapt to other simple use cases.</em>
 </p>
 
 <p align="center">
@@ -26,11 +26,11 @@ Hover over the sun by the clock and scroll with your mouse or two fingers to cha
 
 No extraction or admin rights needed. The files are unsigned, so Windows may show a warning. Brightness control requires a compatible built-in display.
 
-## Low RAM design
+## Low-RAM design
 
-BrightWheel uses native C++ and responds to Windows events instead of polling the display. It remains responsive eventhough when idle, it releases resident pages.
+BrightWheel uses native C++ and responds to Windows events instead of polling the display. It releases resident pages when idle and stays responsive.
 
-Compared to early versions, private resident RAM dropped >50x **<0.15 MB idle**. Private committed memory stayed at 1.84 MiB. Results may vary.
+At idle, BrightWheel uses **less than 0.15 MB** of private resident RAM, less than one-fiftieth of what early versions used. Private committed memory stayed at 1.84 MiB. Results may vary.
 
 ## Flux mode
 
