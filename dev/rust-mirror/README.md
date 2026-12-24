@@ -17,6 +17,20 @@ Start at `hover` in [tray.rs](src/tray.rs). It places a transparent input window
 | [Cargo.toml](Cargo.toml) · [Cargo.lock](Cargo.lock) | The first selects Windows bindings and release settings. The second pins dependency versions. |
 | [.gitignore](.gitignore) | Keeps Cargo’s local build output out of Git. |
 
+## How the Rust worker runs
+
+The tray uses a Windows message loop, and the monitor API exposes a blocking write. Here, asynchronous means the tray can accept the next scroll while that write is in progress. The mirror uses a standard-library thread for the duration of a burst. A Tokio runtime or a task per scroll would add scheduling machinery to a device that accepts one write at a time.
+
+**Who owns what.** The tray owns `Displays`, the selected monitor, and the loaded driver API. While a burst is active, it also owns a `Worker` with a `JoinHandle`. An `Arc<Mutex<Burst>>` shares four pieces of state with the worker: the newest pending target, the last confirmed hardware value, the last write’s failure flag, and whether the thread has finished its loop. The background thread never draws the label or changes the selected monitor. [Worker source](src/display_worker.rs) · [Display ownership](src/display.rs)
+
+**The lock ends before the driver call.** The worker takes the pending target, drops the mutex guard, and calls the Windows function. The tray can acquire the mutex during that call and replace the waiting target. On return, the worker records success or failure and checks the slot again. If a user reverses direction and the pending target already matches the last confirmed value, a redundant write can be skipped. After a failed call the worker still attempts a newer pending request.
+
+**Finishing a burst.** The worker marks the burst done and posts `DISPLAY_WRITE_DONE`. The tray harvests the current worker’s result and updates the level or reads the hardware again after a failure. Input can arrive between the worker marking itself done and the tray receiving the notification. In that case the submission path collects the completed worker and can start a new burst. A late notification simply checks the worker the tray owns at that moment. [Submission and result handling](src/display.rs) · [Message dispatch](src/main.rs)
+
+**Keeping Win32 handles valid.** Moving a raw handle into a thread does not extend its Windows lifetime. Before closing a monitor or unloading its driver functions, the owner clears pending work and joins its worker. Only the call already inside the driver may need to finish. On the built-in panel the mirror takes the direct LCD path and never creates this worker.
+
+The external-display unit test exercises the real dispatch code with a delayed fake driver, including failure recovery, coarse hardware levels, and selection changes. The C++ guide records the [shared benchmark and its limits](../README.md#measured-behavior).
+
 ## Build and try it
 
 On Windows 11 x64, install rustup and the [MinGW-w64 tools used by the C++ build](../README.md#build-and-test). Keep this folder inside `dev` so Cargo can find the shared resources. From `dev/rust-mirror`, run in PowerShell:
