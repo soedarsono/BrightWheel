@@ -8,9 +8,13 @@ static BOOL WINAPI testCursor(POINT* p){*p=pointer;return TRUE;}
 #include "../BrightWheel.cpp"
 #undef GetCursorPos
 
-enum Action { wait, moveAway, wheel, horizontalWheel, rightClick, returnToMenu };
+enum Action { wait, moveAway, wheel, horizontalWheel, rightClick, iconWheel, iconHover, returnToMenu };
 struct Case {const char* name;int page;Action action;unsigned minMs,maxMs;};
 static const Case cases[]={
+ {"Sleep hover back to icon",1,iconHover,500,1400},
+ {"Settings hover back to icon",0,iconHover,500,1400},
+ {"Sleep wheel over icon",1,iconWheel,200,1400},
+ {"Settings wheel over icon",0,iconWheel,200,1400},
  {"Sleep timeout",1,wait,4900,6500},
  {"More pointer departure",2,moveAway,200,1400},
  {"Sleep scroll",1,wheel,200,1400},
@@ -32,6 +36,18 @@ static void CALLBACK inject(HWND h,UINT,UINT_PTR timer,DWORD){
  }
  if(!menu)return;
  switch(action){
+ case iconHover:{
+  if(GetTickCount64()-opened<500){
+   RECT row={};GetMenuItemRect(nullptr,trackedMenu,0,&row);
+   pointer={(row.left+row.right)/2,(row.top+row.bottom)/2};return;
+  }
+  pointer={(trayAnchor.left+trayAnchor.right)/2,(trayAnchor.top+trayAnchor.bottom)/2};break;
+ }
+ case iconWheel:{
+
+  INPUT event={};event.type=INPUT_MOUSE;event.mi.dwFlags=MOUSEEVENTF_WHEEL;event.mi.mouseData=WHEEL_DELTA;
+  SendInput(1,&event,sizeof(event));break;
+ }
  case returnToMenu:{
   auto elapsed=GetTickCount64()-opened;
   if(elapsed>=1100 && elapsed<3200){
@@ -54,7 +70,7 @@ static void CALLBACK inject(HWND h,UINT,UINT_PTR timer,DWORD){
 }
 // Exercise the native menu loop without changing power state or display brightness.
 int main(){
- testing=true;displaysKnown=true;
+ SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);testing=true;displaysKnown=true;
  WNDCLASSW wc={};wc.lpfnWndProc=proc;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"BrightWheelDismissQA";
  if(!RegisterClassW(&wc))return 1;
  owner=CreateWindowExW(WS_EX_TOOLWINDOW,wc.lpszClassName,L"Dismiss test",WS_POPUP,0,0,1,1,nullptr,nullptr,wc.hInstance,nullptr);
@@ -66,7 +82,10 @@ int main(){
   pointer={GetSystemMetrics(SM_CXSCREEN)/2,GetSystemMetrics(SM_CYSCREEN)/2};
   action=c.action;opened=GetTickCount64();
   if(action!=wait)SetTimer(owner,77,300,inject);
+  POINT original={};::GetCursorPos(&original);
+  if(action==iconWheel)SetCursorPos(pointer.x,pointer.y);
   popup(c.page);
+  if(action==iconWheel)SetCursorPos(original.x,original.y);
   auto elapsed=GetTickCount64()-opened;KillTimer(owner,77);
   printf("%s: %llu ms\n",c.name,elapsed);fflush(stdout);
   if(elapsed<c.minMs || elapsed>c.maxMs || trackedMenu || menuUp)return 3;

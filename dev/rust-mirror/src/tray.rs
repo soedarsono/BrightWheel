@@ -263,21 +263,47 @@ pub(super) unsafe fn build_menu(page: usize) -> HMENU {
     m
 }
 thread_local! {
+    static WAS_ON_ICON: Cell<bool> = const { Cell::new(false) };
     static RESUME_WHEEL: Cell<i32> = const { Cell::new(0) };
     static OUTSIDE_SINCE: Cell<u64> = const { Cell::new(0) };
     static TRACKED_MENU: Cell<Option<(RECT, u64)>> = const { Cell::new(None) };
+}
+unsafe fn over_menu_at(p: POINT) -> bool {
+    let h = WindowFromPoint(p);
+    let mut class = [0u16; 16];
+    !h.is_null()
+        && GetWindowThreadProcessId(h, null_mut()) == GetCurrentThreadId()
+        && GetClassNameW(h, class.as_mut_ptr(), 16) == 6
+        && class[..6].iter().copied().eq("#32768".encode_utf16())
+}
+unsafe extern "system" fn tray_wheel(code: i32, msg: usize, data: isize) -> isize {
+    if code == HC_ACTION as i32 && matches!(msg as u32, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) {
+        if let Some((anchor, _)) = TRACKED_MENU.get() {
+            let mouse = &*(data as *const MSLLHOOKSTRUCT);
+            let on_menu = over_menu_at(mouse.pt);
+            let on_icon = !on_menu && PtInRect(&anchor, mouse.pt) != 0;
+            if on_icon || on_menu {
+                if on_icon && msg as u32 == WM_MOUSEWHEEL {
+                    RESUME_WHEEL.set((mouse.mouseData >> 16) as i16 as i32);
+                }
+                EndMenu();
+                return 1;
+            }
+        }
+    }
+    CallNextHookEx(null_mut(), code, msg, data)
 }
 unsafe extern "system" fn check_menu(_: HWND, _: u32, _: usize, _: u32) {
     let Some((anchor, deadline)) = TRACKED_MENU.get() else {
         return;
     };
     let p = cursor();
-    let h = WindowFromPoint(p);
-    let mut class = [0u16; 16];
-    let over_menu = !h.is_null()
-        && GetWindowThreadProcessId(h, null_mut()) == GetCurrentThreadId()
-        && GetClassNameW(h, class.as_mut_ptr(), 16) == 6
-        && class[..6].iter().copied().eq("#32768".encode_utf16());
+    let over_menu = over_menu_at(p);
+    let on_icon = !over_menu && PtInRect(&anchor, p) != 0;
+    if !WAS_ON_ICON.replace(on_icon) && on_icon {
+        EndMenu();
+        return;
+    }
     let now = GetTickCount64();
     if deadline != 0 {
         if now < deadline && (over_menu || PtInRect(&anchor, p) != 0) {
@@ -357,6 +383,8 @@ pub(super) unsafe fn popup(mut page: usize) {
             null_mut(),
             GetCurrentThreadId(),
         );
+        WAS_ON_ICON.set(PtInRect(&anchor, cursor()) != 0);
+        let wheel = SetWindowsHookExW(WH_MOUSE_LL, Some(tray_wheel), GetModuleHandleW(null()), 0);
         let mut item = 0;
         if !filter.is_null() && SetTimer(owner, 7, 100, Some(check_menu)) != 0 {
             item = TrackPopupMenuEx(
@@ -368,6 +396,9 @@ pub(super) unsafe fn popup(mut page: usize) {
                 null(),
             ) as usize;
             KillTimer(owner, 7);
+        }
+        if !wheel.is_null() {
+            UnhookWindowsHookEx(wheel);
         }
         TRACKED_MENU.set(None);
         if !filter.is_null() {

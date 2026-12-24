@@ -453,6 +453,20 @@ HMENU trackedMenu=nullptr;
 RECT trayAnchor={};
 ULONGLONG powerDeadline=0, outsideSince=0;
 int resumeWheel=0;
+bool overMenu(POINT p);
+bool wasOnIcon=false;
+LRESULT CALLBACK trayWheel(int code,WPARAM msg,LPARAM data){
+ if(code==HC_ACTION && trackedMenu && (msg==WM_MOUSEWHEEL || msg==WM_MOUSEHWHEEL)){
+  const auto& mouse=*reinterpret_cast<const MSLLHOOKSTRUCT*>(data);
+  bool onIcon=PtInRect(&trayAnchor,mouse.pt) && !overMenu(mouse.pt);
+  if(onIcon || overMenu(mouse.pt)){
+   if(onIcon && msg==WM_MOUSEWHEEL)resumeWheel=static_cast<short>(HIWORD(mouse.mouseData));
+   EndMenu();
+   return 1;
+  }
+ }
+ return CallNextHookEx(nullptr,code,msg,data);
+}
 bool overMenu(POINT p){
  HWND h=WindowFromPoint(p);
  if(!h || GetWindowThreadProcessId(h,nullptr)!=GetCurrentThreadId())return false;
@@ -463,11 +477,15 @@ bool overMenu(POINT p){
 void CALLBACK checkMenu(HWND,UINT,UINT_PTR,DWORD){
  if(!trackedMenu)return;
  POINT p={};bool havePoint=GetCursorPos(&p)!=FALSE;
+ bool onMenu=havePoint && overMenu(p);
+ bool onIcon=havePoint && !onMenu && PtInRect(&trayAnchor,p);
+ if(onIcon && !wasOnIcon){EndMenu();return;}
+ wasOnIcon=onIcon;
  auto now=GetTickCount64();
  if(powerDeadline){
-  if(now<powerDeadline && havePoint && (PtInRect(&trayAnchor,p)||overMenu(p)))return;
+  if(now<powerDeadline && havePoint && (onIcon||onMenu))return;
  }else{
-  if(havePoint && overMenu(p)){outsideSince=0;return;}
+  if(onMenu){outsideSince=0;return;}
   if(!outsideSince)outsideSince=now;
   if(now-outsideSince<2500)return;
  }
@@ -497,11 +515,14 @@ void popup(int page){
   trayAnchor=r;InflateRect(&trayAnchor,5,5);
   powerDeadline=page?GetTickCount64()+5000:0;
   HHOOK filter=SetWindowsHookExW(WH_MSGFILTER,filterMenuInput,nullptr,GetCurrentThreadId());
+  POINT initial={};wasOnIcon=GetCursorPos(&initial) && PtInRect(&trayAnchor,initial);
+  HHOOK wheel=SetWindowsHookExW(WH_MOUSE_LL,trayWheel,GetModuleHandleW(nullptr),0);
   int item=0;
   if(filter && SetTimer(owner,7,100,checkMenu)){
    item=TrackPopupMenuEx(m,TPM_RETURNCMD|TPM_NONOTIFY|TPM_CENTERALIGN|TPM_BOTTOMALIGN,(r.left+r.right)/2,r.top-2,owner,nullptr);
    KillTimer(owner,7);
   }
+  if(wheel)UnhookWindowsHookEx(wheel);
   trackedMenu=nullptr;
   if(filter)UnhookWindowsHookEx(filter);
   DestroyMenu(m);
