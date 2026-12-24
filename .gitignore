@@ -1,0 +1,19 @@
+# Local binaries and generated files
+*.exe
+*.dll
+*.a
+*.o
+*.obj
+*.pdb
+*.log
+*.zip
+/build/
+/dist/
+
+# Machine-local settings
+.vs/
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+.DS_Store
