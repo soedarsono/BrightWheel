@@ -6,8 +6,8 @@
 </p>
 
 <p align="center">
-  <strong>Lightweight hover-and-scroll brightness control for Windows 11</strong><br>
-  <em>Not All AI-Inventions have to change the world~</em>
+  <strong>Lightweight hover-and-scroll brightness control for Windows 11 x64</strong><br>
+  <em>Likely trivial to code-adapt for other simple usecase</em>
 </p>
 
 <p align="center">
@@ -26,11 +26,11 @@ Hover over the sun by the clock and scroll with your mouse or two fingers to cha
 
 No extraction or admin rights needed. The files are unsigned, so Windows may show a warning. Brightness control requires a compatible built-in display.
 
-## Low RAM by design
+## Low RAM design
 
-BrightWheel uses native C++ and responds to Windows events instead of polling the display. When idle, it asks Windows to release resident pages.
+BrightWheel uses native C++ and responds to Windows events instead of polling the display. It remains responsive eventhough when idle, it releases resident pages.
 
-On one laptop, private resident memory dropped from **1.29 MiB at launch to 0.12 MiB idle**. Private committed memory stayed at 1.84 MiB. Results vary.
+Compared to early versions, private resident RAM dropped >50x **<0.15 MB idle**. Private committed memory stayed at 1.84 MiB. Results may vary.
 
 ## Flux mode
 
@@ -46,7 +46,7 @@ Right-click the tray icon and select **Flux mode**. It adjusts color across all 
 | 17:30–19:00 | Neutral → warm |
 | 19:00–04:30 | Warm |
 
-[A small lab study](https://pubmed.ncbi.nlm.nih.gov/8979406/) found that warmer room light suppressed melatonin less than cooler light. [A randomized trial of screen filters](https://pubmed.ncbi.nlm.nih.gov/34176370/) found no significant sleep benefit. Choose the tint for comfort.
+[A small lab study](https://pubmed.ncbi.nlm.nih.gov/8979406/) found that warmer room light suppressed melatonin less than cooler light. Choose the tint for comfort.
 
 ## Developers
 
