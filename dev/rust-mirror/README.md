@@ -11,6 +11,7 @@ Start at `hover` in [tray.rs](src/tray.rs). It places a transparent input window
 | [src/main.rs](src/main.rs) | Startup, saved settings, the Windows message loop and the hold-at-zero power gesture. The heap cleanup runs before window creation. |
 | [src/tray.rs](src/tray.rs) | Icon tiers, hover label, menu order and the display picker. |
 | [src/display.rs](src/display.rs) | Laptop panel requests and external monitor controls. A `Drop` implementation releases each physical monitor handle. |
+| [src/display_worker.rs](src/display_worker.rs) | An on-demand thread writes the latest requested external brightness. The tray receives a completion message when the burst ends. |
 | [src/flux.rs](src/flux.rs) | Local time → tint strength → color matrix. Tracks the last applied tint so another app’s filter is preserved. |
 | [build.rs](build.rs) | Compiles the shared [Windows resources](../BrightWheel.rc), including the segment-heap manifest and four icons. |
 | [Cargo.toml](Cargo.toml) · [Cargo.lock](Cargo.lock) | The first selects Windows bindings and release settings. The second pins dependency versions. |

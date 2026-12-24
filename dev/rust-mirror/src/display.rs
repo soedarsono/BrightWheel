@@ -1,4 +1,5 @@
 //! Built-in LCD control, DDC/CI discovery and percent-to-hardware conversion.
+use super::display_worker::{Worker, WriteBrightness};
 use super::*;
 use windows_sys::Win32::Devices::Display::{
     DISPLAYPOLICY_AC, DISPLAYPOLICY_DC, DISPLAY_BRIGHTNESS, IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS,
@@ -8,14 +9,13 @@ use windows_sys::Win32::{Storage::FileSystem::*, System::IO::DeviceIoControl};
 type Count = unsafe extern "system" fn(HMONITOR, *mut u32) -> i32;
 type Enumerate = unsafe extern "system" fn(HMONITOR, u32, *mut PHYSICAL_MONITOR) -> i32;
 type Read = unsafe extern "system" fn(HANDLE, *mut u32, *mut u32, *mut u32) -> i32;
-type Write = unsafe extern "system" fn(HANDLE, u32) -> i32;
 type Close = unsafe extern "system" fn(HANDLE) -> i32;
 struct Api {
     _dll: Library,
     count: Count,
     enumerate: Enumerate,
     read: Read,
-    write: Write,
+    write: WriteBrightness,
     close: Close,
 }
 impl Api {
@@ -49,11 +49,17 @@ impl Drop for Monitor {
 }
 #[derive(Default)]
 pub struct Displays {
+    worker: Option<Worker>,
     monitors: Vec<Monitor>,
     api: Option<Api>,
     pub internal: bool,
     pub selected: Option<usize>,
     pub known: bool,
+}
+impl Drop for Displays {
+    fn drop(&mut self) {
+        self.finish_worker(true);
+    }
 }
 pub fn percent(low: u32, v: u32, high: u32) -> Option<i32> {
     if high <= low || v < low || v > high {
@@ -191,6 +197,26 @@ unsafe extern "system" fn collect(m: HMONITOR, _: HDC, _: *mut RECT, ctx: isize)
     1
 }
 impl Displays {
+    fn finish_worker(&mut self, cancel_pending: bool) -> Option<(Option<i32>, bool)> {
+        let (confirmed, failed) = self.worker.take()?.finish(cancel_pending);
+        let m = self.monitors.get_mut(self.selected?)?;
+        m.value = confirmed;
+        Some((percent(m.low, confirmed, m.high), failed))
+    }
+
+    pub fn harvest(&mut self) -> Option<(Option<i32>, bool)> {
+        if self.worker.as_ref().is_some_and(Worker::done) {
+            return self.finish_worker(true);
+        }
+        None
+    }
+
+    pub fn select(&mut self, display: Option<usize>) {
+        if self.selected != display {
+            self.finish_worker(true);
+            self.selected = display;
+        }
+    }
     pub unsafe fn init(&mut self) {
         self.internal = panel(None).is_some();
         if !self.internal {
@@ -198,6 +224,7 @@ impl Displays {
         }
     }
     pub unsafe fn discover(&mut self) {
+        self.finish_worker(true);
         let key = self
             .selected
             .and_then(|i| self.monitors.get(i))
@@ -225,6 +252,24 @@ impl Displays {
         self.monitors.iter().map(|m| m.label.as_str())
     }
     pub unsafe fn read(&mut self) -> Option<i32> {
+        if self.worker.as_ref().is_some_and(|w| !w.done()) {
+            let m = self.monitors.get(self.selected?)?;
+            return percent(m.low, m.value, m.high);
+        }
+        self.confirmed_read()
+    }
+    // Hardware diagnostics must observe the physical result, including the
+    // restoration write, even on a slow monitor.
+    pub unsafe fn diagnostic_read(&mut self) -> Option<i32> {
+        self.finish_worker(false);
+        self.confirmed_read()
+    }
+
+    pub unsafe fn confirmed_read(&mut self) -> Option<i32> {
+        self.harvest();
+        if self.worker.is_some() {
+            return None;
+        }
         if let Some(i) = self.selected {
             let m = self.monitors.get_mut(i)?;
             let (mut low, mut value, mut high) = (0, 0, 0);
@@ -242,6 +287,9 @@ impl Displays {
     }
     pub unsafe fn write(&mut self, p: i32) -> Option<i32> {
         if let Some(i) = self.selected {
+            if self.harvest().is_some_and(|(_, failed)| failed) {
+                self.confirmed_read()?;
+            }
             let m = self.monitors.get_mut(i)?;
             let current = percent(m.low, m.value, m.high)?;
             let mut raw =
@@ -254,9 +302,25 @@ impl Displays {
                     raw -= 1
                 }
             }
-            if (self.api.as_ref()?.write)(m.handle, raw) == 0 {
-                return None;
+            if let Some(worker) = &self.worker {
+                if worker.replace_pending(raw) {
+                    m.value = raw;
+                    return percent(m.low, raw, m.high);
+                }
+                // The worker finished between harvest and enqueue. Recompute
+                // against its confirmed value before starting another burst.
+                if self.finish_worker(true)?.1 {
+                    self.confirmed_read()?;
+                }
+                return self.write(p);
             }
+            self.worker = Some(Worker::start(
+                m.handle,
+                self.api.as_ref()?.write,
+                ui().owner,
+                m.value,
+                raw,
+            )?);
             m.value = raw;
             percent(m.low, raw, m.high)
         } else if self.internal {
@@ -291,7 +355,18 @@ impl Displays {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
-    static LAST_WRITE: AtomicU32 = AtomicU32::new(0);
+    use std::time::{Duration, Instant};
+    static HARDWARE: AtomicU32 = AtomicU32::new(6);
+    static WRITES: AtomicU32 = AtomicU32::new(0);
+    static FAIL: AtomicU32 = AtomicU32::new(7);
+    static HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+    fn wait_for(mut ready: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !ready() {
+            assert!(Instant::now() < deadline, "worker timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
     static RELEASED: AtomicU32 = AtomicU32::new(0);
     unsafe extern "system" fn count(_: HMONITOR, _: *mut u32) -> i32 {
         0
@@ -301,12 +376,23 @@ mod tests {
     }
     unsafe extern "system" fn read(_: HANDLE, low: *mut u32, v: *mut u32, high: *mut u32) -> i32 {
         *low = 2;
-        *v = 6;
+        *v = HARDWARE.load(Ordering::Acquire);
         *high = 10;
         1
     }
     unsafe extern "system" fn write(_: HANDLE, v: u32) -> i32 {
-        LAST_WRITE.store(v, Ordering::Relaxed);
+        WRITES.fetch_add(1, Ordering::Release);
+        // Hold the first call open until the tray has submitted the burst.
+        // A timeout lets teardown complete even if the test fails.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while HOLD.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        if FAIL.load(Ordering::Relaxed) == v {
+            return 0;
+        }
+        HARDWARE.store(v, Ordering::Release);
         1
     }
     unsafe extern "system" fn close(_: HANDLE) -> i32 {
@@ -314,7 +400,7 @@ mod tests {
         1
     }
     #[test]
-    fn external_display_uses_driver_range_and_releases_handle() {
+    fn delayed_external_writes_coalesce_recover_and_release_handle() {
         let api = Api {
             _dll: Library(null_mut()),
             count,
@@ -333,6 +419,7 @@ mod tests {
             high: 0,
         };
         let mut d = Displays {
+            worker: None,
             monitors: vec![monitor],
             api: Some(api),
             selected: Some(0),
@@ -341,10 +428,33 @@ mod tests {
         };
         unsafe {
             assert_eq!(d.read(), Some(50));
-            assert_eq!(d.write(51), Some(63));
-            assert_eq!(LAST_WRITE.load(Ordering::Relaxed), 7);
+            assert_eq!(d.write(51), Some(63)); // one hardware tick on a coarse display
+            wait_for(|| WRITES.load(Ordering::Acquire) == 1);
+            assert_eq!(d.write(80), Some(75));
             assert_eq!(d.write(100), Some(100));
-            assert_eq!(LAST_WRITE.load(Ordering::Relaxed), 10);
+            assert_eq!(d.read(), Some(100)); // optimistic while the first write is blocked
+            assert_eq!(d.confirmed_read(), None);
+            assert_eq!(HARDWARE.load(Ordering::Acquire), 6);
+            HOLD.store(false, Ordering::Release);
+            wait_for(|| d.worker.as_ref().unwrap().done());
+            assert_eq!(d.harvest(), Some((Some(100), false)));
+            assert_eq!(WRITES.load(Ordering::Acquire), 2); // intermediate failure, latest succeeds
+            assert_eq!(HARDWARE.load(Ordering::Acquire), 10);
+
+            FAIL.store(2, Ordering::Relaxed);
+            assert_eq!(d.write(0), Some(0));
+            assert_eq!(d.confirmed_read(), None);
+            wait_for(|| d.worker.as_ref().unwrap().done());
+            assert_eq!(d.harvest(), Some((Some(100), true)));
+            assert_eq!(d.confirmed_read(), Some(100));
+
+            assert_eq!(d.write(75), Some(75));
+            wait_for(|| WRITES.load(Ordering::Acquire) == 4);
+            assert_eq!(d.write(50), Some(50));
+            d.select(None); // finish active write, discard pending write
+            assert_eq!(HARDWARE.load(Ordering::Acquire), 8);
+            assert_eq!(WRITES.load(Ordering::Acquire), 4);
+            assert_eq!(RELEASED.load(Ordering::Relaxed), 0);
         }
         drop(d);
         assert_eq!(RELEASED.load(Ordering::Relaxed), 1);

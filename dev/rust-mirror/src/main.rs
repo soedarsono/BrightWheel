@@ -26,6 +26,7 @@ use windows_sys::{
     },
 };
 mod display;
+mod display_worker;
 mod flux;
 mod tray;
 use tray::*;
@@ -64,6 +65,7 @@ const RUN: *const u16 = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const CLASS: *const u16 = w!("BrightWheelNative");
 const BRIGHT: GUID = GUID::from_u128(0x8ffee2c6_2d01_46be_adb9_398addc5b4ff);
 const TRAY: u32 = WM_APP + 12;
+const DISPLAY_WRITE_DONE: u32 = WM_APP + 13;
 // Outside the 0–100 brightness range, matching the C++ gesture result.
 const SHOW_POWER_MENU: i32 = 101;
 #[derive(Default, Clone, Copy)]
@@ -309,7 +311,7 @@ unsafe fn wheel(d: i32) {
     }
     let b = edit(|u| u.scroll.apply(d, t, u.level, u.step));
     if b == SHOW_POWER_MENU {
-        if DISPLAYS.with_borrow_mut(|d| d.read()) == Some(0) {
+        if DISPLAYS.with_borrow_mut(|d| d.confirmed_read()) == Some(0) {
             popup(1)
         }
     } else if b != ui().level {
@@ -357,6 +359,19 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize
             return 0;
         }
         match msg {
+            DISPLAY_WRITE_DONE => {
+                // A queued completion can arrive after selection or discovery.
+                // Only harvest the currently owned worker and display.
+                if let Some((confirmed, failed)) = DISPLAYS.with_borrow_mut(|d| d.harvest()) {
+                    if failed {
+                        read_level();
+                        SetTimer(h, 3, 350, None);
+                    } else {
+                        update(confirmed);
+                    }
+                }
+                return 0;
+            }
             TRAY => {
                 match lp as u32 & 0xffff {
                     WM_MOUSEMOVE | NIN_POPUPOPEN => hover(),
@@ -582,7 +597,7 @@ unsafe fn self_test() -> i32 {
         0,
     );
     Sleep(300);
-    let after = DISPLAYS.with_borrow_mut(|d| d.read());
+    let after = DISPLAYS.with_borrow_mut(|d| d.diagnostic_read());
     for _ in 0..4 {
         SendMessageW(
             ui().pad,
@@ -592,9 +607,12 @@ unsafe fn self_test() -> i32 {
         );
     }
     Sleep(300);
-    let restored = DISPLAYS.with_borrow_mut(|d| d.read());
+    let restored = DISPLAYS.with_borrow_mut(|d| d.diagnostic_read());
     if restored != Some(orig) {
-        DISPLAYS.with_borrow_mut(|d| d.write(orig));
+        DISPLAYS.with_borrow_mut(|d| {
+            d.write(orig);
+            d.diagnostic_read()
+        });
     }
     let menu = build_menu(0);
     let short = build_menu(1);

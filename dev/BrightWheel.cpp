@@ -66,6 +66,7 @@ Function systemProc(HMODULE module,const char* name){
  return reinterpret_cast<Function>(reinterpret_cast<void*>(GetProcAddress(module,name)));
 }
 #include "registry.h"
+#include "monitor-worker.h"
 
 bool loadMonitorApi(){
  if(monitorApi.module)return true;
@@ -104,7 +105,14 @@ int brightnessPercent(DWORD minimum,DWORD current,DWORD maximum){
 DWORD brightnessUnits(DWORD minimum,DWORD maximum,int percent){
  return minimum+DWORD(((maximum-minimum)*static_cast<unsigned long long>(clamp(percent,0,100))+50)/100);
 }
+MonitorWorker monitorWorker;
+bool displayWritePending=false;
+void retireDisplayWrites(){
+ monitorWorker.retire();
+ displayWritePending=false;
+}
 void releaseDisplays(){
+ retireDisplayWrites();
  for(size_t i=0;i<externalCount;i++)monitorApi.close(externalDisplays[i].handle);
  if(externalDisplays)HeapFree(GetProcessHeap(),0,externalDisplays);
  externalDisplays=nullptr;
@@ -165,6 +173,7 @@ void discoverDisplays(){
 int readPanel(){
  if(selectedExternal<0)return internalAvailable?panel():-1;
  auto& display=externalDisplays[selectedExternal];
+ if(displayWritePending)return brightnessPercent(display.minimum,display.lastValue,display.maximum);
  DWORD low=0,value=0,high=0;
  if(!monitorApi.read(display.handle,&low,&value,&high))return -1;
  int result=brightnessPercent(low,value,high);
@@ -181,11 +190,18 @@ int writePanelValue(int percent){
   if(percent>current && raw<display.maximum)++raw;
   if(percent<current && raw>display.minimum)--raw;
  }
- if(!monitorApi.write(display.handle,raw))return -1;
+ // The diagnostic harness sends synchronous input without a message loop.
+ if(testing){
+  if(!monitorApi.write(display.handle,raw))return -1;
+ }else{
+  displayWritePending=monitorWorker.submit(owner,display.handle,monitorApi.write,raw);
+  if(!displayWritePending)return -1;
+ }
  display.lastValue=raw;
  return brightnessPercent(display.minimum,raw,display.maximum);
 }
 bool writePanel(int percent){return writePanelValue(percent)>=0;}
+bool powerMenuReady(){return !displayWritePending && readPanel()==0;}
 constexpr auto prefs=L"Software\\BrightWheel";
 bool flux=false,paused=false,initialized=false,ours=false;
 MAGCOLOREFFECT applied={};
@@ -452,6 +468,7 @@ void popup(int page){
   else if(item==22)PostMessageW(owner,WM_CLOSE,0,0);
   else if(item==25){discoverDisplays();update(readPanel());}
   else if(item==24 || (item>=int(firstExternal) && size_t(item-firstExternal)<externalCount)){
+   retireDisplayWrites();
    selectedExternal=item==24?-1:int(item-firstExternal);
    update(readPanel());
   }
@@ -469,6 +486,20 @@ void releaseUnusedHeapPages(){
  HEAP_OPTIMIZE_RESOURCES_INFORMATION hints={HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION,0};
  HeapSetInformation(nullptr,HeapOptimizeResources,&hints,sizeof(hints));
 }
+void finishDisplayWrite(){
+ MonitorWorker::Result result{};
+ if(!displayWritePending||!monitorWorker.pollResult(result))return;
+ displayWritePending=false;
+ auto& display=externalDisplays[selectedExternal];
+ if(result.applied){
+  display.lastValue=result.value;
+  update(brightnessPercent(display.minimum,result.value,display.maximum));
+ }else{
+  int actual=readPanel();
+  update(actual);
+  if(actual<0)SetTimer(owner,3,350,nullptr);
+ }
+}
 LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
  if(h==meter && msg==WM_PAINT){paint();return 0;}
  if(h==pad){
@@ -480,10 +511,11 @@ LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
    POINT p;GetCursorPos(&p);
    if(!testing&&!PtInRect(&box,p))return 0;
    auto now=GetTickCount64();
+   finishDisplayWrite();
    if(level<0||now-readTime>3000)update(readPanel());
    if(level<0)return 0;
    int b=scroll.apply(GET_WHEEL_DELTA_WPARAM(wp),now,level);
-   if(b==101){if(readPanel()==0)popup(1);return 0;}
+   if(b==101){if(powerMenuReady())popup(1);return 0;}
    if(b!=level){
     int applied=writePanelValue(b);
     update(applied);
@@ -493,6 +525,7 @@ LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
   }
  }
  if(h==owner){
+  if(msg==MonitorWorker::completion){finishDisplayWrite();return 0;}
   if(msg==trayMsg){
    lp=LOWORD(lp);
    if(lp==WM_MOUSEMOVE||lp==NIN_POPUPOPEN)hover();
@@ -634,9 +667,10 @@ int runApp(HINSTANCE instance,const wchar_t* cmd){
   if(notify)UnregisterPowerSettingNotification(notify);
   Shell_NotifyIconW(NIM_DELETE,&ni);
  }
+ releaseDisplays();unloadMonitorApi();
  DestroyWindow(pad);DestroyWindow(meter);DestroyWindow(owner);
  for(auto ic:icons)DestroyIcon(ic);
- releaseDisplays();unloadMonitorApi();CloseHandle(singleton);return code;
+ CloseHandle(singleton);return code;
 }
 
 // Explorer and the Run key normally supply only an executable name. In that

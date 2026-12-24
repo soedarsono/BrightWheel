@@ -324,13 +324,13 @@ pub(super) unsafe fn popup(mut page: usize) {
             }
             25 => detect(),
             24 => {
-                DISPLAYS.with_borrow_mut(|d| d.selected = None);
+                DISPLAYS.with_borrow_mut(|d| d.select(None));
                 read_level()
             }
             1000.. => {
                 DISPLAYS.with_borrow_mut(|d| {
                     if item - 1000 < d.labels().count() {
-                        d.selected = Some(item - 1000)
+                        d.select(Some(item - 1000))
                     }
                 });
                 read_level()
