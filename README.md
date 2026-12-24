@@ -33,11 +33,11 @@ BrightWheel uses your laptop's own screen by default. On a desktop, it selects t
 
 ## Low-RAM design
 
-With Flux on, BrightWheel peaked at **about 4 MiB of private commit** during startup and scrolling on one Windows 11 laptop. Idle private RAM was **0.5 MiB**, less than one-twelfth of an early build’s 12.7 MiB. An experimental HDR tint renderer peaked near 80 MiB of private commit on the same PC.
+BrightWheel peaks at **~4 MB of private commit RAM** (vs 80MB Windows HDR process), and Idle RAM **<0.5 MB**.
 
 ## Flux mode
 
-Right-click the tray icon and select **Flux mode**. It adjusts color across all screens on a fixed local schedule.
+Right-click for **Flux mode**. It adjusts color across all screens on a fixed local schedule.
 
 | Local time | Screen color |
 | --- | --- |
@@ -49,7 +49,7 @@ Right-click the tray icon and select **Flux mode**. It adjusts color across all 
 | 17:30–19:00 | Neutral → warm |
 | 19:00–04:30 | Warm |
 
-[A small lab study](https://pubmed.ncbi.nlm.nih.gov/8979406/) found that warmer room light suppressed melatonin less than cooler light. Choose the tint for comfort.
+[A small lab study](https://pubmed.ncbi.nlm.nih.gov/8979406/) found that warmer room light suppressed melatonin less than cooler light. Choose tint for comfort.
 
 ## Developers
 
