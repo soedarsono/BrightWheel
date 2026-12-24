@@ -33,9 +33,7 @@ BrightWheel uses your laptop's own screen by default. On a desktop, it selects t
 
 ## Low-RAM design
 
-BrightWheel uses native C++ and responds to Windows events instead of polling the display. It releases resident pages when idle and stays responsive.
-
-On one Windows 11 laptop with Flux active, idle private commit fell from **4.76 MiB to 3.78 MiB**. The new build had 0.50 MiB of private resident RAM in the same sample. Results vary.
+With Flux on, BrightWheel peaked at **about 4 MiB of private commit** during startup and scrolling on one Windows 11 laptop. Idle private RAM was **0.5 MiB**, less than one-twelfth of an early build’s 12.7 MiB. An experimental HDR tint renderer peaked near 80 MiB of private commit on the same PC.
 
 ## Flux mode
 

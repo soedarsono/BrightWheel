@@ -1,1 +1,9 @@
 1 24 "BrightWheel.manifest"
+
+100 ICON "sun0.ico"
+
+101 ICON "sun1.ico"
+
+102 ICON "sun2.ico"
+
+103 ICON "sun3.ico"

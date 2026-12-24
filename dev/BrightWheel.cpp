@@ -6,8 +6,6 @@
 #include <shellapi.h>
 #include <ntddvdeo.h>
 #include <highlevelmonitorconfigurationapi.h>
-#include <cstdlib>
-#include <cwchar>
 #include <magnification.h>
 extern "C" {
 BOOL WINAPI MagInitialize();
@@ -16,10 +14,7 @@ BOOL WINAPI MagGetFullscreenColorEffect(MAGCOLOREFFECT*);
 BOOL WINAPI MagSetFullscreenColorEffect(MAGCOLOREFFECT*);
 }
 #include <powrprof.h>
-#include <cmath>
-#include <algorithm>
-#include <cstdio>
-#include <cassert>
+#include "text.h"
 
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
 constexpr auto name=L"BrightWheel";
@@ -70,6 +65,8 @@ template<class Function>
 Function systemProc(HMODULE module,const char* name){
  return reinterpret_cast<Function>(reinterpret_cast<void*>(GetProcAddress(module,name)));
 }
+#include "registry.h"
+
 bool loadMonitorApi(){
  if(monitorApi.module)return true;
  MonitorApi api={};
@@ -105,11 +102,11 @@ int brightnessPercent(DWORD minimum,DWORD current,DWORD maximum){
  return int(((current-minimum)*100ULL+range/2)/range);
 }
 DWORD brightnessUnits(DWORD minimum,DWORD maximum,int percent){
- return minimum+DWORD(((maximum-minimum)*static_cast<unsigned long long>(std::clamp(percent,0,100))+50)/100);
+ return minimum+DWORD(((maximum-minimum)*static_cast<unsigned long long>(clamp(percent,0,100))+50)/100);
 }
 void releaseDisplays(){
  for(size_t i=0;i<externalCount;i++)monitorApi.close(externalDisplays[i].handle);
- free(externalDisplays);
+ if(externalDisplays)HeapFree(GetProcessHeap(),0,externalDisplays);
  externalDisplays=nullptr;
  externalCount=0;
  selectedExternal=-1;
@@ -119,9 +116,9 @@ BOOL CALLBACK collectDisplays(HMONITOR monitor,HDC,LPRECT,LPARAM){
  MONITORINFOEXW info={};info.cbSize=sizeof(info);
  DWORD count=0;
  if(!GetMonitorInfoW(monitor,&info) || !monitorApi.count(monitor,&count) || !count || count>256)return TRUE;
- auto* monitors=static_cast<PHYSICAL_MONITOR*>(calloc(count,sizeof(PHYSICAL_MONITOR)));
+ auto* monitors=static_cast<PHYSICAL_MONITOR*>(HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,count*sizeof(PHYSICAL_MONITOR)));
  if(!monitors)return TRUE;
- if(!monitorApi.enumerate(monitor,count,monitors)){free(monitors);return TRUE;}
+ if(!monitorApi.enumerate(monitor,count,monitors)){HeapFree(GetProcessHeap(),0,monitors);return TRUE;}
  for(DWORD i=0;i<count;i++){
   const auto& physical=monitors[i];
   DWORD low=0,high=0,value=0;
@@ -129,7 +126,10 @@ BOOL CALLBACK collectDisplays(HMONITOR monitor,HDC,LPRECT,LPARAM){
    monitorApi.close(physical.hPhysicalMonitor);
    continue;
   }
-  auto* enlarged=static_cast<ExternalDisplay*>(realloc(externalDisplays,(externalCount+1)*sizeof(ExternalDisplay)));
+  const size_t bytes=(externalCount+1)*sizeof(ExternalDisplay);
+  auto heap=GetProcessHeap();
+  auto* enlarged=static_cast<ExternalDisplay*>(externalDisplays
+      ? HeapReAlloc(heap,0,externalDisplays,bytes) : HeapAlloc(heap,0,bytes));
   if(!enlarged){monitorApi.close(physical.hPhysicalMonitor);continue;}
   externalDisplays=enlarged;
   auto& entry=externalDisplays[externalCount++];
@@ -140,24 +140,24 @@ BOOL CALLBACK collectDisplays(HMONITOR monitor,HDC,LPRECT,LPARAM){
    if(description[j]==L'&')entry.label[used++]=L'&';
    entry.label[used++]=description[j];
   }
-  swprintf(entry.label+used,_countof(entry.label)-used,L" (%u)",unsigned(externalCount));
+  Text(entry.label+used,_countof(entry.label)-used).append(L" (").number(externalCount).character(L')');
   DISPLAY_DEVICEW device={};device.cb=sizeof(device);
   EnumDisplayDevicesW(info.szDevice,i,&device,EDD_GET_DEVICE_INTERFACE_NAME);
   if(device.DeviceID[0])lstrcpynW(entry.key,device.DeviceID,_countof(entry.key));
-  else swprintf(entry.key,_countof(entry.key),L"%ls/%lu",info.szDevice,i);
+  else Text(entry.key).append(info.szDevice).character(L'/').number(i);
  }
- free(monitors);
+ HeapFree(GetProcessHeap(),0,monitors);
  return TRUE;
 }
 void discoverDisplays(){
  wchar_t previous[128]={};
- if(selectedExternal>=0)wcscpy(previous,externalDisplays[selectedExternal].key);
+ if(selectedExternal>=0)Text(previous).append(externalDisplays[selectedExternal].key);
  releaseDisplays();
  internalAvailable=panel()>=0;
  if(loadMonitorApi())EnumDisplayMonitors(nullptr,nullptr,collectDisplays,0);
  if(!externalCount)unloadMonitorApi();
  for(size_t i=0;i<externalCount;i++){
-  if(wcscmp(externalDisplays[i].key,previous)==0){selectedExternal=int(i);break;}
+  if(sameText(externalDisplays[i].key,previous)){selectedExternal=int(i);break;}
  }
  if(selectedExternal<0 && !internalAvailable && externalCount)selectedExternal=0;
  displaysKnown=true;
@@ -194,7 +194,10 @@ MAGCOLOREFFECT neutral(){
  return a;
 }
 bool equalColor(const MAGCOLOREFFECT& a,const MAGCOLOREFFECT& b){
- return memcmp(&a,&b,sizeof a)==0;
+ for(unsigned row=0;row<5;++row)
+  for(unsigned col=0;col<5;++col)
+   if(a.transform[row][col]!=b.transform[row][col])return false;
+ return true;
 }
 // 0 is neutral. Positive values warm the evening, negative values cool the morning.
 int strength(int m){
@@ -283,7 +286,7 @@ void schedule(){
 }
 void toggleFlux(){
  DWORD value=!flux;
- if(RegSetKeyValueW(HKEY_CURRENT_USER,prefs,L"Flux",REG_DWORD,&value,sizeof value)){
+ if(Registry().write(prefs,L"Flux",REG_DWORD,&value,sizeof value)){
   MessageBoxW(owner,L"Could not save Flux mode.",name,MB_OK);return;
  }
  flux=value;schedule();
@@ -291,30 +294,7 @@ void toggleFlux(){
 int tier(int b){return b<=0?0:b<=33?1:b<=66?2:3;}
 // Supersampled white outline, with a crescent at zero and progressively brighter suns.
 HICON sun(int t){
- constexpr int N=32;
- BITMAPINFO info={};info.bmiHeader={sizeof(BITMAPINFOHEADER),N,-N,1,32,BI_RGB};
- DWORD* bits=nullptr;HBITMAP color=CreateDIBSection(nullptr,&info,DIB_RGB_COLORS,(void**)&bits,nullptr,0);
- BYTE mb[N*N/8]={};HBITMAP mask=CreateBitmap(N,N,1,1,mb);
- for(int j=0;j<N;j++)for(int i=0;i<N;i++){
-  int hits=0;
-  for(int a=0;a<4;a++)for(int b=0;b<4;b++){
-   double x=i+(a+.5)/4-16,y=j+(b+.5)/4-16,d=hypot(x,y);
-   bool hit;
-   if(!t){double delta=hypot(x-5.8,y+5.8);hit=(d<=12 && delta>=10.6 && (d>9.6||delta<13.0));}
-   else{
-    double r=t==1?6:7;
-    hit=(d<=r && (d>=r-2.25 || t==3 || (t==2 && x<0)));
-    double angle=std::remainder(atan2(y,x),3.14159265/4);
-    double u=d*cos(angle),v=d*sin(angle);
-    double end=t==1?11:t==2?13:14.5;
-    hit|=hypot(u-std::clamp(u,r+3.3,end),v)<1.18;
-   }
-   hits+=hit;
-  }
-  bits[j*N+i]=(hits*255/16)*0x01010101u;
- }
- ICONINFO ii={TRUE,0,0,mask,color};HICON ic=CreateIconIndirect(&ii);
- DeleteObject(color);DeleteObject(mask);return ic;
+ return (HICON)LoadImageW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(100+t),IMAGE_ICON,32,32,0);
 }
 bool area(RECT &r){
  NOTIFYICONIDENTIFIER id={sizeof(id)};id.hWnd=owner;id.uID=1;
@@ -352,7 +332,7 @@ struct Scroll{
    return 0;
   }
   carry+=delta;int n=carry/120;carry%=120;
-  return std::clamp(value+n*step,0,100);
+  return clamp(value+n*step,0,100);
  }
 } scroll;
 
@@ -372,7 +352,7 @@ void hover(){
  update(readPanel());
  MONITORINFO mi={sizeof(mi)};GetMonitorInfoW(MonitorFromRect(&box,MONITOR_DEFAULTTONEAREST),&mi);
  int dpi=GetDpiForWindow(pad),w=MulDiv(level<0?180:128,dpi,96),h=MulDiv(31,dpi,96);
- int x=std::clamp(int(box.left+box.right-w)/2,int(mi.rcWork.left+8),int(mi.rcWork.right-w-8));
+ int x=clamp(int(box.left+box.right-w)/2,int(mi.rcWork.left+8),int(mi.rcWork.right-w-8));
  int y=box.top-h-MulDiv(5,dpi,96);if(y<mi.rcWork.top)y=box.bottom+10;
  HRGN rg=CreateRoundRectRgn(0,0,w+1,h+1,h/4,h/4);
  if(!SetWindowRgn(meter,rg,FALSE))DeleteObject(rg);
@@ -391,23 +371,30 @@ void paint(){
  HFONT font=CreateFontW(-MulDiv(12,GetDpiForWindow(meter),96),0,0,0,400,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI");
  auto prior=SelectObject(dc,font);
  wchar_t label[40]=L"Use display settings";
- if(level>=0)swprintf(label,40,L"Brightness: %d%%",level);
+ if(level>=0)Text(label).append(L"Brightness: ").integer(level).character(L'%');
  DrawTextW(dc,label,-1,&rc,DT_CENTER|DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX);
  SelectObject(dc,prior);DeleteObject(font);BitBlt(out,0,0,w,h,dc,0,0,SRCCOPY);
  SelectObject(dc,old);DeleteObject(bmp);DeleteDC(dc);EndPaint(meter,&ps);
 }
-bool starts(){return RegGetValueW(HKEY_CURRENT_USER,run,name,RRF_RT_REG_SZ,nullptr,nullptr,nullptr)==ERROR_SUCCESS;}
+bool starts(){return Registry().read(run,name,RRF_RT_REG_SZ,nullptr,nullptr)==ERROR_SUCCESS;}
 void toggle(){
- wchar_t file[MAX_PATH];GetModuleFileNameW(nullptr,file,MAX_PATH);
- wchar_t cmd[MAX_PATH+3];swprintf(cmd,MAX_PATH+3,L"\"%ls\"",file);
- LONG err=starts()?RegDeleteKeyValueW(HKEY_CURRENT_USER,run,name):RegSetKeyValueW(HKEY_CURRENT_USER,run,name,REG_SZ,cmd,DWORD((lstrlenW(cmd)+1)*2));
+ wchar_t file[MAX_PATH];
+ const DWORD length=GetModuleFileNameW(nullptr,file,_countof(file));
+ if(!length||length>=_countof(file)){MessageBoxW(owner,L"Could not read the startup path.",name,MB_OK);return;}
+ wchar_t cmd[MAX_PATH+3];Text(cmd).character(L'"').append(file).character(L'"');
+ Registry registry;
+ LONG err=starts()?registry.remove(run,name):registry.write(run,name,REG_SZ,cmd,DWORD((length+3)*sizeof(wchar_t)));
  if(err)MessageBoxW(owner,L"Couldn't update startup settings.",name,MB_OK);
 }
 void settings(){leave();ShellExecuteW(nullptr,L"open",L"ms-settings:display",nullptr,nullptr,SW_SHOWNORMAL);}
 void power(int item){
  if(testing)return;
  if(item==50){
-  if(!SetSuspendState(FALSE,FALSE,FALSE))MessageBoxW(owner,L"Sleep is unavailable.",name,MB_OK);
+  auto lib=LoadLibraryExW(L"PowrProf.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+  auto suspend=lib?systemProc<decltype(&SetSuspendState)>(lib,"SetSuspendState"):nullptr;
+  bool slept=suspend&&suspend(FALSE,FALSE,FALSE);
+  if(lib)FreeLibrary(lib);
+  if(!slept)MessageBoxW(owner,L"Sleep is unavailable.",name,MB_OK);
  }else if(item==52||item==53){
   bool restart=item==52;
   if(MessageBoxW(owner,restart?L"Restart this PC now? Save your work first.":L"Shut down this PC now? Save your work first.",name,MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION|MB_SETFOREGROUND)!=IDYES)return;
@@ -423,7 +410,8 @@ HMENU build(int page){
   add(21,L"Display settings");
   AppendMenuW(m,MF_SEPARATOR,0,nullptr);
   add(0,L"Screen brightness",MF_GRAYED);
-  for(int n:{1,2,5,10}){wchar_t label[32];swprintf(label,32,L"%d%% per step",n);add(n,label,n==step?MF_CHECKED:0);}
+  constexpr int steps[]={1,2,5,10};
+  for(int n:steps){wchar_t label[32];Text(label).integer(n).append(L"% per step");add(n,label,n==step?MF_CHECKED:0);}
   AppendMenuW(m,MF_SEPARATOR,0,nullptr);
   add(20,L"Start with Windows",starts()?MF_CHECKED:0);
   add(23,!flux?L"Flux mode":paused?L"Flux mode (paused)":k>0?L"Flux mode (warm)":k<0?L"Flux mode (cool)":L"Flux mode (daylight)",flux?MF_CHECKED:0);
@@ -453,7 +441,11 @@ void popup(int page){
   int item=TrackPopupMenuEx(m,TPM_RETURNCMD|TPM_NONOTIFY|TPM_CENTERALIGN|TPM_BOTTOMALIGN|TPM_RIGHTBUTTON,(r.left+r.right)/2,r.top-2,owner,nullptr);
   DestroyMenu(m);
   if(item==51){page=2;continue;}
-  if(item>=1&&item<=10){step=item;RegSetKeyValueW(HKEY_CURRENT_USER,L"Software\\BrightWheel",L"Step",REG_DWORD,&step,sizeof(step));}
+  if(item>=1&&item<=10){
+   DWORD value=DWORD(item);
+   if(Registry().write(prefs,L"Step",REG_DWORD,&value,sizeof(value))==ERROR_SUCCESS)step=item;
+   else MessageBoxW(owner,L"Could not save the brightness step.",name,MB_OK);
+  }
   else if(item==23)toggleFlux();
   else if(item==20)toggle();
   else if(item==21)settings();
@@ -467,6 +459,15 @@ void popup(int page){
   break;
  }
  PostMessageW(owner,WM_NULL,0,0);menuUp=false;idleLater();
+}
+bool sameGuid(const GUID& a,const GUID& b){
+ if(a.Data1!=b.Data1||a.Data2!=b.Data2||a.Data3!=b.Data3)return false;
+ for(unsigned i=0;i<8;++i)if(a.Data4[i]!=b.Data4[i])return false;
+ return true;
+}
+void releaseUnusedHeapPages(){
+ HEAP_OPTIMIZE_RESOURCES_INFORMATION hints={HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION,0};
+ HeapSetInformation(nullptr,HeapOptimizeResources,&hints,sizeof(hints));
 }
 LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
  if(h==meter && msg==WM_PAINT){paint();return 0;}
@@ -514,8 +515,7 @@ LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
    if(wp==6){
     KillTimer(owner,6);
     if(!active&&!menuUp){
-     HEAP_OPTIMIZE_RESOURCES_INFORMATION hints={HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION,0};
-     HeapSetInformation(nullptr,HeapOptimizeResources,&hints,sizeof(hints));
+     releaseUnusedHeapPages();
      SetProcessWorkingSetSize(GetCurrentProcess(),SIZE_T(-1),SIZE_T(-1));
     }
    }
@@ -524,7 +524,7 @@ LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
   if(msg==WM_POWERBROADCAST){
    if(wp==PBT_POWERSETTINGCHANGE && lp){
     auto note=(POWERBROADCAST_SETTING*)lp;
-    if(note->PowerSetting==currentBrightness && note->DataLength>=1){
+    if(sameGuid(note->PowerSetting,currentBrightness) && note->DataLength>=1){
      int value=note->Data[0];
      if(internalAvailable && selectedExternal<0 && (!active || GetTickCount64()-scroll.last>500))update(value);
     }
@@ -539,30 +539,39 @@ LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
  return DefWindowProcW(h,msg,wp,lp);
 }
 
-int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR cmd,int){
- if(wcscmp(cmd,L"--displays")==0){
+int runApp(HINSTANCE instance,const wchar_t* cmd){
+ if(sameText(cmd,L"--displays")){
   discoverDisplays();
-  printf("Built-in brightness: %s\n",internalAvailable?"available":"unavailable");
-  printf("Physical displays exposing DDC/CI brightness: %zu\n",externalCount);
+  printLine(internalAvailable?L"Built-in brightness: available":L"Built-in brightness: unavailable");
+  wchar_t line[160];Text(line).append(L"Physical displays exposing DDC/CI brightness: ").number(externalCount);printLine(line);
   for(size_t i=0;i<externalCount;i++){
    const auto& display=externalDisplays[i];
-   printf("Display %zu: range %lu..%lu, current %lu\n",i+1,display.minimum,display.maximum,display.lastValue);
+   Text(line).append(L"Display ").number(i+1).append(L": range ").number(display.minimum).append(L"..").number(display.maximum).append(L", current ").number(display.lastValue);printLine(line);
   }
   releaseDisplays();unloadMonitorApi();return 0;
  }
- testing=wcscmp(cmd,L"--test")==0;
- ImmDisableIME(-1);
+ testing=sameText(cmd,L"--test");
+ // Reclaim loader scratch space before creating the windows and tray icon.
+ releaseUnusedHeapPages();
+ // Windows may already have loaded the input-method manager.
+ if(auto ime=GetModuleHandleW(L"imm32.dll")){
+  auto disable=systemProc<decltype(&ImmDisableIME)>(ime,"ImmDisableIME");
+  if(disable)disable(DWORD(-1));
+ }
  SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
  HANDLE singleton=CreateMutexW(nullptr,FALSE,testing?L"Local\\BWTestWindow":L"Local\\BrightWheelDesktop");
  if(GetLastError()==ERROR_ALREADY_EXISTS)return 0;
  WNDCLASSW wc={};wc.hInstance=instance;wc.lpfnWndProc=proc;wc.lpszClassName=L"BrightWheelNative";
  wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);RegisterClassW(&wc);
  auto make=[&](DWORD ex,const wchar_t* title){return CreateWindowExW(WS_EX_TOOLWINDOW|ex,wc.lpszClassName,title,WS_POPUP,0,0,0,0,nullptr,nullptr,instance,nullptr);};
- owner=make(0,name);pad=make(WS_EX_NOACTIVATE|WS_EX_LAYERED,L"Brightness Input");meter=make(WS_EX_NOACTIVATE,L"Brightness Level");
+ owner=make(0,name);
+ pad=make(WS_EX_NOACTIVATE|WS_EX_LAYERED,L"Brightness Input");
+ meter=make(WS_EX_NOACTIVATE,L"Brightness Level");
+ if(!owner||!pad||!meter)return 2;
  SetLayeredWindowAttributes(pad,0,2,LWA_ALPHA);
  for(int i=0;i<4;i++)icons[i]=sun(i);
  DWORD n=sizeof(step),pref=5;
- if(!RegGetValueW(HKEY_CURRENT_USER,L"Software\\BrightWheel",L"Step",RRF_RT_REG_DWORD,nullptr,&pref,&n)&&(pref==1||pref==2||pref==5||pref==10))step=pref;
+ if(!Registry().read(L"Software\\BrightWheel",L"Step",RRF_RT_REG_DWORD,&pref,&n)&&(pref==1||pref==2||pref==5||pref==10))step=pref;
  taskbar=RegisterWindowMessageW(L"TaskbarCreated");
  internalAvailable=panel()>=0;
  if(!internalAvailable)discoverDisplays();
@@ -600,22 +609,22 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR cmd,int){
   Sleep(250);
   if(readPanel()!=orig){writePanel(orig);ok=false;}
   ok&=strength(269)==1000&&strength(270)==1000&&strength(330)==500&&strength(360)==250&&strength(389)==8&&strength(390)==0&&strength(420)==-1000&&strength(540)==0&&strength(1050)==0&&strength(1095)==500&&strength(1140)==1000;
-  for(int i=0;i<1440;i++)ok&=abs(strength(i)-strength((i+1)%1440))<=34;
+  for(int i=0;i<1440;i++)ok&=(strength(i)-strength((i+1)%1440)>=-34 && strength(i)-strength((i+1)%1440)<=34);
   flux=true;
   HMENU menu=build(0);ok&=GetMenuItemID(menu,0)==21&&GetMenuItemID(menu,8)==20&&GetMenuItemID(menu,9)==23&&GetSubMenu(menu,10)!=nullptr&&GetMenuItemID(menu,11)==22&&(GetMenuState(menu,23,MF_BYCOMMAND)&MF_CHECKED);DestroyMenu(menu);
   bool warm=setColor(1000),cool=setColor(-1000),normal=setColor(0);
   MAGCOLOREFFECT check={};normal=normal&&colorApi.read(&check)&&equalColor(check,neutral());
-  printf("warm %d cool %d normal %d\n",warm,cool,normal);
+  wchar_t line[128];Text(line).append(L"warm ").number(warm).append(L" cool ").number(cool).append(L" normal ").number(normal);printLine(line);
   endColor();ok&=warm&&cool&&normal;
   if(!ok||after!=orig+direction*5||restored!=orig)code=5;
-  printf("Panel %d -> %d -> %d; gesture timing, icons and power menu %s\n",orig,after,restored,ok?"OK":"failed");
+  Text(line).append(L"Panel ").integer(orig).append(L" -> ").integer(after).append(L" -> ").integer(restored).append(ok?L"; gesture timing, icons and power menu OK":L"; self-test failed");printLine(line);
  }else{
   auto notify=RegisterPowerSettingNotification(owner,&currentBrightness,DEVICE_NOTIFY_WINDOW_HANDLE);
   DWORD flag=0; n=sizeof flag;
-  flux=RegGetValueW(HKEY_CURRENT_USER,prefs,L"Flux",RRF_RT_REG_DWORD,nullptr,&flag,&n)==ERROR_SUCCESS&&flag==1;
+  flux=Registry().read(prefs,L"Flux",RRF_RT_REG_DWORD,&flag,&n)==ERROR_SUCCESS&&flag==1;
   addTray();schedule();SetTimer(owner,6,8000,nullptr);
   RECT r={};area(r);
-  wchar_t title[128];swprintf(title,128,L"BrightWheel | %d%% | tray %ld,%ld %ldx%ld",level,r.left,r.top,r.right-r.left,r.bottom-r.top);SetWindowTextW(owner,title);
+  wchar_t title[128];Text(title).append(L"BrightWheel | ").integer(level).append(L"% | tray ").integer(r.left).character(L',').integer(r.top).character(L' ').integer(r.right-r.left).character(L'x').integer(r.bottom-r.top);SetWindowTextW(owner,title);
   MSG msg;while(GetMessageW(&msg,nullptr,0,0)>0){TranslateMessage(&msg);DispatchMessageW(&msg);}
   if(notify)UnregisterPowerSettingNotification(notify);
   Shell_NotifyIconW(NIM_DELETE,&ni);
@@ -623,4 +632,33 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR cmd,int){
  DestroyWindow(pad);DestroyWindow(meter);DestroyWindow(owner);
  for(auto ic:icons)DestroyIcon(ic);
  releaseDisplays();unloadMonitorApi();CloseHandle(singleton);return code;
+}
+
+// Explorer and the Run key normally supply only an executable name. In that
+// case there is nothing to parse. Delegate switches and unusual command lines
+// to the Windows parser so quoted diagnostic arguments keep working.
+bool mayHaveArguments(const wchar_t* command){
+ if(!*command || *command==L' ' || *command==L'\t')return true;
+ if(*command==L'"'){
+  ++command;
+  while(*command && *command!=L'"')++command;
+  if(*command)++command;
+ }else{
+  while(*command && *command!=L' ' && *command!=L'\t'){
+   if(*command==L'"')return true;
+   ++command;
+  }
+ }
+ while(*command==L' ' || *command==L'\t')++command;
+ return *command!=0;
+}
+
+extern "C" void entry(){
+ const wchar_t* command=GetCommandLineW();
+ int argc=0;
+ auto args=mayHaveArguments(command)?CommandLineToArgvW(command,&argc):nullptr;
+ const wchar_t* option=(args && argc==2)?args[1]:L"";
+ int rc=runApp(GetModuleHandleW(nullptr),option);
+ if(args)LocalFree(args);
+ ExitProcess(rc);
 }
