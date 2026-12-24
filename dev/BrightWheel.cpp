@@ -408,13 +408,6 @@ HMENU build(int page){
  if(page==0){
   int k=strength(minuteNow());
   add(21,L"Display settings");
-  AppendMenuW(m,MF_SEPARATOR,0,nullptr);
-  add(0,L"Screen brightness",MF_GRAYED);
-  constexpr int steps[]={1,2,5,10};
-  for(int n:steps){wchar_t label[32];Text(label).integer(n).append(L"% per step");add(n,label,n==step?MF_CHECKED:0);}
-  AppendMenuW(m,MF_SEPARATOR,0,nullptr);
-  add(20,L"Start with Windows",starts()?MF_CHECKED:0);
-  add(23,!flux?L"Flux mode":paused?L"Flux mode (paused)":k>0?L"Flux mode (warm)":k<0?L"Flux mode (cool)":L"Flux mode (daylight)",flux?MF_CHECKED:0);
   HMENU displays=CreatePopupMenu();
   if(internalAvailable)AppendMenuW(displays,MF_STRING|(selectedExternal<0?MF_CHECKED:0),24,L"Built-in screen");
   for(size_t i=0;i<externalCount;i++){
@@ -422,6 +415,13 @@ HMENU build(int page){
   }
   AppendMenuW(displays,MF_STRING,25,L"Detect displays again");
   AppendMenuW(m,MF_POPUP,reinterpret_cast<UINT_PTR>(displays),L"Brightness display");
+  AppendMenuW(m,MF_SEPARATOR,0,nullptr);
+  add(0,L"Screen brightness",MF_GRAYED);
+  constexpr int steps[]={1,2,5,10};
+  for(int n:steps){wchar_t label[32];Text(label).integer(n).append(L"% per step");add(n,label,n==step?MF_CHECKED:0);}
+  AppendMenuW(m,MF_SEPARATOR,0,nullptr);
+  add(20,L"Start with Windows",starts()?MF_CHECKED:0);
+  add(23,!flux?L"Flux mode":paused?L"Flux mode (paused)":k>0?L"Flux mode (warm)":k<0?L"Flux mode (cool)":L"Flux mode (daylight)",flux?MF_CHECKED:0);
   add(22,L"Exit");
  }else{
   if(page==1)add(51,L"More\x2026");
@@ -611,7 +611,12 @@ int runApp(HINSTANCE instance,const wchar_t* cmd){
   ok&=strength(269)==1000&&strength(270)==1000&&strength(330)==500&&strength(360)==250&&strength(389)==8&&strength(390)==0&&strength(420)==-1000&&strength(540)==0&&strength(1050)==0&&strength(1095)==500&&strength(1140)==1000;
   for(int i=0;i<1440;i++)ok&=(strength(i)-strength((i+1)%1440)>=-34 && strength(i)-strength((i+1)%1440)<=34);
   flux=true;
-  HMENU menu=build(0);ok&=GetMenuItemID(menu,0)==21&&GetMenuItemID(menu,8)==20&&GetMenuItemID(menu,9)==23&&GetSubMenu(menu,10)!=nullptr&&GetMenuItemID(menu,11)==22&&(GetMenuState(menu,23,MF_BYCOMMAND)&MF_CHECKED);DestroyMenu(menu);
+  HMENU menu=build(0);
+  HMENU displays=GetSubMenu(menu,1);
+  ok&=GetMenuItemID(menu,0)==21 && displays && GetMenuState(displays,25,MF_BYCOMMAND)!=UINT(-1);
+  ok&=GetMenuItemID(menu,9)==20 && GetMenuItemID(menu,10)==23 && GetMenuItemID(menu,11)==22;
+  ok&=(GetMenuState(menu,23,MF_BYCOMMAND)&MF_CHECKED)!=0;
+  DestroyMenu(menu);
   bool warm=setColor(1000),cool=setColor(-1000),normal=setColor(0);
   MAGCOLOREFFECT check={};normal=normal&&colorApi.read(&check)&&equalColor(check,neutral());
   wchar_t line[128];Text(line).append(L"warm ").number(warm).append(L" cool ").number(cool).append(L" normal ").number(normal);printLine(line);
