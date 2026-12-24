@@ -15,7 +15,8 @@
   <a href="https://x.com/soedarsono_aj"><img src="dev/assets/x.svg" alt="X: @soedarsono_aj"></a>
 </p>
 
-Hover over the sun by the clock and scroll with your mouse or two fingers to change brightness. Right-click to choose the step size, enable Flux mode or start BrightWheel at sign-in.
+Hover over the Sun! Scroll (or "zoom" with touchpad) to change brightness! 
+Right-click for Flux, etc.
 
 ## Install or uninstall
 
@@ -30,7 +31,7 @@ No extraction or admin rights needed. The files are unsigned, so Windows may sho
 
 BrightWheel uses native C++ and responds to Windows events instead of polling the display. It releases resident pages when idle and stays responsive.
 
-At idle, BrightWheel uses **less than 0.15 MB** of private resident RAM, less than one-fiftieth of what early versions used. Private committed memory stayed at 1.84 MiB. Results may vary.
+At idle, BrightWheel uses **less than 0.15 MB** of private resident RAM, <1/50 of what early versions. Results may vary.
 
 ## Flux mode
 
