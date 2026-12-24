@@ -2,6 +2,8 @@
 
 [App and downloads](../README.md) · [C++ source](BrightWheel.cpp) · [Contributing](CONTRIBUTING.md)
 
+[Rust learning mirror](rust-mirror/) — follow the same tray gesture, brightness change and Flux schedule in Rust.
+
 ## Build and test
 
 Install [MSYS2](https://www.msys2.org/) and run this in its MINGW64 shell.
