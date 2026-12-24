@@ -6,8 +6,8 @@
 #include <shellapi.h>
 #include <ntddvdeo.h>
 #include <highlevelmonitorconfigurationapi.h>
-#include <vector>
-#include <string>
+#include <cstdlib>
+#include <cwchar>
 #include <magnification.h>
 extern "C" {
 BOOL WINAPI MagInitialize();
@@ -55,12 +55,46 @@ int panel(int target=-1){
  CloseHandle(f);return b<=100?b:-1;
 }
 // Query external displays only on discovery, resume, or a topology change.
+// These Windows APIs are optional and only needed while a compatible device is in use.
+struct MonitorApi {
+ HMODULE module;
+ decltype(&GetNumberOfPhysicalMonitorsFromHMONITOR) count;
+ decltype(&GetPhysicalMonitorsFromHMONITOR) enumerate;
+ decltype(&GetMonitorBrightness) read;
+ decltype(&SetMonitorBrightness) write;
+ decltype(&DestroyPhysicalMonitor) close;
+};
+MonitorApi monitorApi={};
+
+template<class Function>
+Function systemProc(HMODULE module,const char* name){
+ return reinterpret_cast<Function>(reinterpret_cast<void*>(GetProcAddress(module,name)));
+}
+bool loadMonitorApi(){
+ if(monitorApi.module)return true;
+ MonitorApi api={};
+ api.module=LoadLibraryExW(L"Dxva2.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+ if(!api.module)return false;
+ api.count=systemProc<decltype(api.count)>(api.module,"GetNumberOfPhysicalMonitorsFromHMONITOR");
+ api.enumerate=systemProc<decltype(api.enumerate)>(api.module,"GetPhysicalMonitorsFromHMONITOR");
+ api.read=systemProc<decltype(api.read)>(api.module,"GetMonitorBrightness");
+ api.write=systemProc<decltype(api.write)>(api.module,"SetMonitorBrightness");
+ api.close=systemProc<decltype(api.close)>(api.module,"DestroyPhysicalMonitor");
+ if(!api.count||!api.enumerate||!api.read||!api.write||!api.close){FreeLibrary(api.module);return false;}
+ monitorApi=api;
+ return true;
+}
+void unloadMonitorApi(){
+ if(monitorApi.module)FreeLibrary(monitorApi.module);
+ monitorApi={};
+}
 struct ExternalDisplay {
  HANDLE handle;
  DWORD minimum, maximum, lastValue;
- std::wstring key, label;
+ wchar_t key[128],label[2*PHYSICAL_MONITOR_DESCRIPTION_SIZE+24];
 };
-std::vector<ExternalDisplay> externalDisplays;
+ExternalDisplay* externalDisplays=nullptr;
+size_t externalCount=0;
 int selectedExternal=-1;
 bool internalAvailable=false, displaysKnown=false;
 constexpr UINT firstExternal=1000;
@@ -74,53 +108,65 @@ DWORD brightnessUnits(DWORD minimum,DWORD maximum,int percent){
  return minimum+DWORD(((maximum-minimum)*static_cast<unsigned long long>(std::clamp(percent,0,100))+50)/100);
 }
 void releaseDisplays(){
- for(const auto& display:externalDisplays)DestroyPhysicalMonitor(display.handle);
- externalDisplays.clear();
+ for(size_t i=0;i<externalCount;i++)monitorApi.close(externalDisplays[i].handle);
+ free(externalDisplays);
+ externalDisplays=nullptr;
+ externalCount=0;
  selectedExternal=-1;
  displaysKnown=false;
 }
 BOOL CALLBACK collectDisplays(HMONITOR monitor,HDC,LPRECT,LPARAM){
  MONITORINFOEXW info={};info.cbSize=sizeof(info);
  DWORD count=0;
- if(!GetMonitorInfoW(monitor,&info) || !GetNumberOfPhysicalMonitorsFromHMONITOR(monitor,&count) || !count || count>256)return TRUE;
- std::vector<PHYSICAL_MONITOR> monitors(count);
- if(!GetPhysicalMonitorsFromHMONITOR(monitor,count,monitors.data()))return TRUE;
+ if(!GetMonitorInfoW(monitor,&info) || !monitorApi.count(monitor,&count) || !count || count>256)return TRUE;
+ auto* monitors=static_cast<PHYSICAL_MONITOR*>(calloc(count,sizeof(PHYSICAL_MONITOR)));
+ if(!monitors)return TRUE;
+ if(!monitorApi.enumerate(monitor,count,monitors)){free(monitors);return TRUE;}
  for(DWORD i=0;i<count;i++){
   const auto& physical=monitors[i];
   DWORD low=0,high=0,value=0;
-  if(!GetMonitorBrightness(physical.hPhysicalMonitor,&low,&value,&high) || brightnessPercent(low,value,high)<0){
-   DestroyPhysicalMonitor(physical.hPhysicalMonitor);
+  if(!monitorApi.read(physical.hPhysicalMonitor,&low,&value,&high) || brightnessPercent(low,value,high)<0){
+   monitorApi.close(physical.hPhysicalMonitor);
    continue;
   }
-  std::wstring label=physical.szPhysicalMonitorDescription;
-  if(label.empty())label=L"Monitor";
-  for(size_t pos=0;(pos=label.find(L'&',pos))!=label.npos;pos+=2)label.insert(pos,1,L'&');
-  label+=L" ("+std::to_wstring(externalDisplays.size()+1)+L")";
+  auto* enlarged=static_cast<ExternalDisplay*>(realloc(externalDisplays,(externalCount+1)*sizeof(ExternalDisplay)));
+  if(!enlarged){monitorApi.close(physical.hPhysicalMonitor);continue;}
+  externalDisplays=enlarged;
+  auto& entry=externalDisplays[externalCount++];
+  entry={};entry.handle=physical.hPhysicalMonitor;entry.minimum=low;entry.maximum=high;entry.lastValue=value;
+  const wchar_t* description=physical.szPhysicalMonitorDescription[0]?physical.szPhysicalMonitorDescription:L"Monitor";
+  size_t used=0;
+  for(size_t j=0;j<PHYSICAL_MONITOR_DESCRIPTION_SIZE && description[j];j++){
+   if(description[j]==L'&')entry.label[used++]=L'&';
+   entry.label[used++]=description[j];
+  }
+  swprintf(entry.label+used,_countof(entry.label)-used,L" (%u)",unsigned(externalCount));
   DISPLAY_DEVICEW device={};device.cb=sizeof(device);
   EnumDisplayDevicesW(info.szDevice,i,&device,EDD_GET_DEVICE_INTERFACE_NAME);
-  std::wstring key=device.DeviceID;
-  if(key.empty())key=std::wstring(info.szDevice)+L"/"+std::to_wstring(i);
-  externalDisplays.push_back({physical.hPhysicalMonitor,low,high,value,key,label});
+  if(device.DeviceID[0])lstrcpynW(entry.key,device.DeviceID,_countof(entry.key));
+  else swprintf(entry.key,_countof(entry.key),L"%ls/%lu",info.szDevice,i);
  }
+ free(monitors);
  return TRUE;
 }
 void discoverDisplays(){
- std::wstring previous;
- if(selectedExternal>=0)previous=externalDisplays[selectedExternal].key;
+ wchar_t previous[128]={};
+ if(selectedExternal>=0)wcscpy(previous,externalDisplays[selectedExternal].key);
  releaseDisplays();
  internalAvailable=panel()>=0;
- EnumDisplayMonitors(nullptr,nullptr,collectDisplays,0);
- for(size_t i=0;i<externalDisplays.size();i++){
-  if(externalDisplays[i].key==previous){selectedExternal=int(i);break;}
+ if(loadMonitorApi())EnumDisplayMonitors(nullptr,nullptr,collectDisplays,0);
+ if(!externalCount)unloadMonitorApi();
+ for(size_t i=0;i<externalCount;i++){
+  if(wcscmp(externalDisplays[i].key,previous)==0){selectedExternal=int(i);break;}
  }
- if(selectedExternal<0 && !internalAvailable && !externalDisplays.empty())selectedExternal=0;
+ if(selectedExternal<0 && !internalAvailable && externalCount)selectedExternal=0;
  displaysKnown=true;
 }
 int readPanel(){
  if(selectedExternal<0)return internalAvailable?panel():-1;
  auto& display=externalDisplays[selectedExternal];
  DWORD low=0,value=0,high=0;
- if(!GetMonitorBrightness(display.handle,&low,&value,&high))return -1;
+ if(!monitorApi.read(display.handle,&low,&value,&high))return -1;
  int result=brightnessPercent(low,value,high);
  if(result>=0){display.minimum=low;display.maximum=high;display.lastValue=value;}
  return result;
@@ -135,7 +181,7 @@ int writePanelValue(int percent){
   if(percent>current && raw<display.maximum)++raw;
   if(percent<current && raw>display.minimum)--raw;
  }
- if(!SetMonitorBrightness(display.handle,raw))return -1;
+ if(!monitorApi.write(display.handle,raw))return -1;
  display.lastValue=raw;
  return brightnessPercent(display.minimum,raw,display.maximum);
 }
@@ -172,28 +218,52 @@ MAGCOLOREFFECT tint(int k){
  }
  return a;
 }
+struct ColorApi {
+ HMODULE module;
+ decltype(&MagInitialize) start;
+ decltype(&MagUninitialize) stop;
+ decltype(&MagGetFullscreenColorEffect) read;
+ decltype(&MagSetFullscreenColorEffect) write;
+};
+ColorApi colorApi={};
+
+bool startColor(){
+ if(initialized)return true;
+ ColorApi api={};
+ api.module=LoadLibraryExW(L"Magnification.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+ if(!api.module)return false;
+ api.start=systemProc<decltype(api.start)>(api.module,"MagInitialize");
+ api.stop=systemProc<decltype(api.stop)>(api.module,"MagUninitialize");
+ api.read=systemProc<decltype(api.read)>(api.module,"MagGetFullscreenColorEffect");
+ api.write=systemProc<decltype(api.write)>(api.module,"MagSetFullscreenColorEffect");
+ if(!api.start||!api.stop||!api.read||!api.write||!api.start()){FreeLibrary(api.module);return false;}
+ colorApi=api;initialized=true;
+ return true;
+}
 bool setColor(int k){
  if(!initialized&&!k)return true;
- if(!initialized)initialized=MagInitialize()!=FALSE;
- if(!initialized)return false;
+ if(!startColor())return false;
  MAGCOLOREFFECT current={},id=neutral();
- if(!MagGetFullscreenColorEffect(&current))return false;
+ if(!colorApi.read(&current))return false;
  if(!ours||!equalColor(current,applied)){
   ours=false;
   if(!equalColor(current,id))return !k; // another app owns this filter
  }
  auto wanted=tint(k);
  if(!equalColor(current,wanted)){
-  if(!MagSetFullscreenColorEffect(&wanted))return false;
+  if(!colorApi.write(&wanted))return false;
   applied=wanted;ours=k!=0;
-  if(!MagGetFullscreenColorEffect(&current)||!equalColor(current,wanted))return false;
+  if(!colorApi.read(&current)||!equalColor(current,wanted))return false;
  }
  if(!k)ours=false;
  return true;
 }
 void endColor(){
  if(initialized){
-  setColor(0);MagUninitialize();initialized=false;ours=false;
+  setColor(0);
+  colorApi.stop();
+  FreeLibrary(colorApi.module);
+  colorApi={};initialized=false;ours=false;
  }
 }
 int minuteNow(){
@@ -359,8 +429,8 @@ HMENU build(int page){
   add(23,!flux?L"Flux mode":paused?L"Flux mode (paused)":k>0?L"Flux mode (warm)":k<0?L"Flux mode (cool)":L"Flux mode (daylight)",flux?MF_CHECKED:0);
   HMENU displays=CreatePopupMenu();
   if(internalAvailable)AppendMenuW(displays,MF_STRING|(selectedExternal<0?MF_CHECKED:0),24,L"Built-in screen");
-  for(size_t i=0;i<externalDisplays.size();i++){
-   AppendMenuW(displays,MF_STRING|(int(i)==selectedExternal?MF_CHECKED:0),firstExternal+i,externalDisplays[i].label.c_str());
+  for(size_t i=0;i<externalCount;i++){
+   AppendMenuW(displays,MF_STRING|(int(i)==selectedExternal?MF_CHECKED:0),firstExternal+i,externalDisplays[i].label);
   }
   AppendMenuW(displays,MF_STRING,25,L"Detect displays again");
   AppendMenuW(m,MF_POPUP,reinterpret_cast<UINT_PTR>(displays),L"Brightness display");
@@ -389,7 +459,7 @@ void popup(int page){
   else if(item==21)settings();
   else if(item==22)PostMessageW(owner,WM_CLOSE,0,0);
   else if(item==25){discoverDisplays();update(readPanel());}
-  else if(item==24 || (item>=int(firstExternal) && size_t(item-firstExternal)<externalDisplays.size())){
+  else if(item==24 || (item>=int(firstExternal) && size_t(item-firstExternal)<externalCount)){
    selectedExternal=item==24?-1:int(item-firstExternal);
    update(readPanel());
   }
@@ -443,7 +513,11 @@ LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
    if(wp==5)schedule();
    if(wp==6){
     KillTimer(owner,6);
-    if(!active&&!menuUp)SetProcessWorkingSetSize(GetCurrentProcess(),SIZE_T(-1),SIZE_T(-1));
+    if(!active&&!menuUp){
+     HEAP_OPTIMIZE_RESOURCES_INFORMATION hints={HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION,0};
+     HeapSetInformation(nullptr,HeapOptimizeResources,&hints,sizeof(hints));
+     SetProcessWorkingSetSize(GetCurrentProcess(),SIZE_T(-1),SIZE_T(-1));
+    }
    }
    return 0;
   }
@@ -469,12 +543,12 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR cmd,int){
  if(wcscmp(cmd,L"--displays")==0){
   discoverDisplays();
   printf("Built-in brightness: %s\n",internalAvailable?"available":"unavailable");
-  printf("Physical displays exposing DDC/CI brightness: %zu\n",externalDisplays.size());
-  for(size_t i=0;i<externalDisplays.size();i++){
+  printf("Physical displays exposing DDC/CI brightness: %zu\n",externalCount);
+  for(size_t i=0;i<externalCount;i++){
    const auto& display=externalDisplays[i];
    printf("Display %zu: range %lu..%lu, current %lu\n",i+1,display.minimum,display.maximum,display.lastValue);
   }
-  releaseDisplays();return 0;
+  releaseDisplays();unloadMonitorApi();return 0;
  }
  testing=wcscmp(cmd,L"--test")==0;
  ImmDisableIME(-1);
@@ -530,7 +604,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR cmd,int){
   flux=true;
   HMENU menu=build(0);ok&=GetMenuItemID(menu,0)==21&&GetMenuItemID(menu,8)==20&&GetMenuItemID(menu,9)==23&&GetSubMenu(menu,10)!=nullptr&&GetMenuItemID(menu,11)==22&&(GetMenuState(menu,23,MF_BYCOMMAND)&MF_CHECKED);DestroyMenu(menu);
   bool warm=setColor(1000),cool=setColor(-1000),normal=setColor(0);
-  MAGCOLOREFFECT check={};normal=normal&&MagGetFullscreenColorEffect(&check)&&equalColor(check,neutral());
+  MAGCOLOREFFECT check={};normal=normal&&colorApi.read(&check)&&equalColor(check,neutral());
   printf("warm %d cool %d normal %d\n",warm,cool,normal);
   endColor();ok&=warm&&cool&&normal;
   if(!ok||after!=orig+direction*5||restored!=orig)code=5;
@@ -548,5 +622,5 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR cmd,int){
  }
  DestroyWindow(pad);DestroyWindow(meter);DestroyWindow(owner);
  for(auto ic:icons)DestroyIcon(ic);
- releaseDisplays();CloseHandle(singleton);return code;
+ releaseDisplays();unloadMonitorApi();CloseHandle(singleton);return code;
 }

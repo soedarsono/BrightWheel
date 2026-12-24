@@ -36,7 +36,7 @@ The read-only `--displays` option reports the laptop brightness interface and ph
 
 - **Brightness** — Direct LCD requests for laptop panels and the Windows Monitor Configuration API for compatible external monitors. BrightWheel maps each monitor's hardware range to 0–100%. Scrolling down at 0% for one second and at least three wheel steps opens the power menu.
 - **Flux** — A desktop color matrix follows the [local schedule](../README.md#flux-mode). The app checks for competing filters and restores its own tint on exit.
-- **Memory** — A one-shot timer trims the working set after 8 seconds at launch or 30 seconds idle after interaction. Measure private resident bytes separately from committed bytes.
+- **Memory** — The app uses the Windows segment heap. An idle timer asks Windows to decommit unused heap pages and trim the working set. It runs once after 8 seconds at launch or 30 seconds after interaction. Monitor discovery releases its DLL when it finds no compatible devices. Flux loads its DLL when applying a tint and releases it when the filter returns to neutral.
 - **Settings** — `HKCU\Software\BrightWheel` stores step size and Flux. The current user's Run key handles startup.
 
 ## Sign a release
