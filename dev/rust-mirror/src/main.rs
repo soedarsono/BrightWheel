@@ -92,7 +92,7 @@ impl Scroll {
             }
             self.amount -= delta;
             self.carry = 0;
-            if now - self.since >= 1000 && self.amount >= 360 {
+            if now - self.since >= 500 && self.amount >= 180 {
                 self.since = 0;
                 self.amount = 0;
                 return SHOW_POWER_MENU;
@@ -123,6 +123,7 @@ struct Ui {
     test: bool,
     shell_msg: u32,
     last_read: u64,
+    last_dismiss_wheel: u64,
     scroll: Scroll,
 }
 // Window messages run on the tray thread. Copy UI state before calling Win32,
@@ -303,6 +304,13 @@ unsafe fn wheel(d: i32) {
         return;
     }
     let t = GetTickCount64();
+    if state.last_dismiss_wheel != 0 {
+        if d < 0 && state.level == 0 && t - state.last_dismiss_wheel <= 430 {
+            edit(|u| u.last_dismiss_wheel = t);
+            return;
+        }
+        edit(|u| u.last_dismiss_wheel = 0);
+    }
     if state.level < 0 || t - state.last_read > 3000 {
         read_level()
     }
@@ -654,10 +662,10 @@ mod tests {
     #[test]
     fn gesture() {
         let mut s = Scroll::default();
-        for t in [100, 300, 500, 700, 900] {
-            assert_eq!(s.apply(-120, t, 0, 5), 0)
-        }
-        assert_eq!(s.apply(-120, 1100, 0, 5), 101);
+        assert_eq!(s.apply(-60, 200, 0, 5), 0);
+        assert_eq!(s.apply(-60, 500, 0, 5), 0);
+        assert_eq!(s.apply(-59, 699, 0, 5), 0);
+        assert_eq!(s.apply(-1, 700, 0, 5), SHOW_POWER_MENU);
         assert_eq!(s.apply(-120, 2500, 0, 5), 0);
     }
     #[test]

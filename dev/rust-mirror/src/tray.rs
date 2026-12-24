@@ -262,6 +262,50 @@ pub(super) unsafe fn build_menu(page: usize) -> HMENU {
     }
     m
 }
+thread_local! {
+    static RESUME_WHEEL: Cell<i32> = const { Cell::new(0) };
+    static OPEN_SETTINGS_MENU: Cell<bool> = const { Cell::new(false) };
+    static POWER_MENU: Cell<Option<(HMENU, RECT, u64)>> = const { Cell::new(None) };
+}
+unsafe extern "system" fn check_power_menu(_: HWND, _: u32, _: usize, _: u32) {
+    let Some((menu, anchor, deadline)) = POWER_MENU.get() else {
+        return;
+    };
+    let p = cursor();
+    if GetTickCount64() < deadline {
+        if PtInRect(&anchor, p) != 0 {
+            return;
+        }
+        for i in 0..GetMenuItemCount(menu) {
+            let mut row = RECT::default();
+            if GetMenuItemRect(null_mut(), menu, i as u32, &mut row) != 0 {
+                InflateRect(&mut row, 5, 5);
+                if PtInRect(&row, p) != 0 {
+                    return;
+                }
+            }
+        }
+    }
+    EndMenu();
+}
+unsafe extern "system" fn filter_power_input(code: i32, wp: usize, lp: isize) -> isize {
+    if code == MSGF_MENU as i32 && POWER_MENU.get().is_some() {
+        let msg = &*(lp as *const MSG);
+        match msg.message {
+            WM_RBUTTONDOWN => return 1,
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_RBUTTONUP => {
+                OPEN_SETTINGS_MENU.set(msg.message == WM_RBUTTONUP);
+                if msg.message == WM_MOUSEWHEEL {
+                    RESUME_WHEEL.set((msg.wParam >> 16) as i16 as i32);
+                }
+                EndMenu();
+                return 1;
+            }
+            _ => {}
+        }
+    }
+    CallNextHookEx(null_mut(), code, wp, lp)
+}
 pub(super) unsafe fn popup(mut page: usize) {
     if ui().menu {
         return;
@@ -282,15 +326,53 @@ pub(super) unsafe fn popup(mut page: usize) {
     SetForegroundWindow(owner);
     loop {
         let m = build_menu(page);
+        let mut filter = null_mut();
+        if page != 0 {
+            RESUME_WHEEL.set(0);
+            OPEN_SETTINGS_MENU.set(false);
+            let mut anchor = r;
+            InflateRect(&mut anchor, 5, 5);
+            POWER_MENU.set(Some((m, anchor, GetTickCount64() + 5000)));
+            filter = SetWindowsHookExW(
+                WH_MSGFILTER,
+                Some(filter_power_input),
+                null_mut(),
+                GetCurrentThreadId(),
+            );
+            if filter.is_null() || SetTimer(owner, 7, 100, Some(check_power_menu)) == 0 {
+                if !filter.is_null() {
+                    UnhookWindowsHookEx(filter);
+                }
+                POWER_MENU.set(None);
+                DestroyMenu(m);
+                break;
+            }
+        }
         let item = TrackPopupMenuEx(
             m,
-            TPM_RETURNCMD | TPM_NONOTIFY | TPM_CENTERALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
+            TPM_RETURNCMD
+                | TPM_NONOTIFY
+                | TPM_CENTERALIGN
+                | TPM_BOTTOMALIGN
+                | if page == 0 { TPM_RIGHTBUTTON } else { 0 },
             (r.left + r.right) / 2,
             r.top - 2,
             owner,
             null(),
         ) as usize;
+        if page != 0 {
+            POWER_MENU.set(None);
+            KillTimer(owner, 7);
+            UnhookWindowsHookEx(filter);
+        }
         DestroyMenu(m);
+        if !filter.is_null() && OPEN_SETTINGS_MENU.replace(false) {
+            page = 0;
+            if !DISPLAYS.with_borrow(|d| d.known) {
+                detect();
+            }
+            continue;
+        }
         match item {
             51 => {
                 page = 2;
@@ -342,5 +424,15 @@ pub(super) unsafe fn popup(mut page: usize) {
     }
     PostMessageW(owner, WM_NULL, 0, 0);
     edit(|u| u.menu = false);
-    idle()
+    idle();
+    let delta = RESUME_WHEEL.replace(0);
+    if delta != 0 {
+        if delta < 0 {
+            edit(|u| u.last_dismiss_wheel = GetTickCount64());
+        }
+        hover();
+        if ui().active && (delta > 0 || ui().level > 0) {
+            wheel(delta);
+        }
+    }
 }

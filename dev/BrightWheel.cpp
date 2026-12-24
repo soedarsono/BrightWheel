@@ -344,13 +344,15 @@ struct Scroll{
   if(delta<0 && value==0){
    if(!since)since=now;
    amount-=delta;carry=0;
-   if(now-since>=1000 && amount>=360){since=0;amount=0;return 101;}
+   if(now-since>=500 && amount>=180){since=0;amount=0;return 101;}
    return 0;
   }
   carry+=delta;int n=carry/120;carry%=120;
   return clamp(value+n*step,0,100);
  }
 } scroll;
+// After a downward wheel dismisses the menu, wait for that gesture to end.
+ULONGLONG lastDismissWheel=0;
 
 // Tell Windows when the launch/menu resources have gone cold. No idle polling.
 void idleLater(){
@@ -446,6 +448,40 @@ HMENU build(int page){
  }
  return m;
 }
+// TrackPopupMenuEx runs a nested message loop. Its timer exists only while
+// a power menu is open. Allow a small gap between the tray and menu rows.
+HMENU powerMenu=nullptr;
+RECT powerAnchor={};
+ULONGLONG powerDeadline=0;
+void CALLBACK checkPowerMenu(HWND,UINT,UINT_PTR,DWORD){
+ if(!powerMenu)return;
+ POINT p={};
+ if(GetTickCount64()<powerDeadline && GetCursorPos(&p)){
+  if(PtInRect(&powerAnchor,p))return;
+  RECT row={};
+  for(int i=0;i<GetMenuItemCount(powerMenu);++i){
+   if(GetMenuItemRect(nullptr,powerMenu,i,&row)){
+    InflateRect(&row,5,5);
+    if(PtInRect(&row,p))return;
+   }
+  }
+ }
+ EndMenu();
+}
+int resumeWheel=0;
+bool openSettingsMenu=false;
+LRESULT CALLBACK filterPowerInput(int code,WPARAM wp,LPARAM lp){
+ if(code==MSGF_MENU && powerMenu){
+  auto& msg=*reinterpret_cast<MSG*>(lp);
+  if(msg.message==WM_RBUTTONDOWN)return 1;
+  if(msg.message==WM_RBUTTONUP || msg.message==WM_MOUSEWHEEL || msg.message==WM_MOUSEHWHEEL){
+   openSettingsMenu=msg.message==WM_RBUTTONUP;
+   if(msg.message==WM_MOUSEWHEEL)resumeWheel=GET_WHEEL_DELTA_WPARAM(msg.wParam);
+   EndMenu();return 1;
+  }
+ }
+ return CallNextHookEx(nullptr,code,wp,lp);
+}
 void popup(int page){
  if(menuUp)return;
  menuUp=true;leave();RECT r;
@@ -454,8 +490,21 @@ void popup(int page){
  SetForegroundWindow(owner);
  for(;;){
   HMENU m=build(page);
-  int item=TrackPopupMenuEx(m,TPM_RETURNCMD|TPM_NONOTIFY|TPM_CENTERALIGN|TPM_BOTTOMALIGN|TPM_RIGHTBUTTON,(r.left+r.right)/2,r.top-2,owner,nullptr);
+  HHOOK filter=nullptr;
+  if(page!=0){
+   resumeWheel=0;openSettingsMenu=false;
+   powerAnchor=r;InflateRect(&powerAnchor,5,5);
+   powerMenu=m;powerDeadline=GetTickCount64()+5000;
+   filter=SetWindowsHookExW(WH_MSGFILTER,filterPowerInput,nullptr,GetCurrentThreadId());
+   if(!filter || !SetTimer(owner,7,100,checkPowerMenu)){
+    if(filter)UnhookWindowsHookEx(filter);
+    powerMenu=nullptr;DestroyMenu(m);break;
+   }
+  }
+  int item=TrackPopupMenuEx(m,TPM_RETURNCMD|TPM_NONOTIFY|TPM_CENTERALIGN|TPM_BOTTOMALIGN|(page==0?TPM_RIGHTBUTTON:0),(r.left+r.right)/2,r.top-2,owner,nullptr);
+  if(filter){powerMenu=nullptr;KillTimer(owner,7);UnhookWindowsHookEx(filter);}
   DestroyMenu(m);
+  if(filter && openSettingsMenu){openSettingsMenu=false;page=0;if(!displaysKnown){discoverDisplays();update(readPanel());}continue;}
   if(item==51){page=2;continue;}
   if(item>=1&&item<=10){
    DWORD value=DWORD(item);
@@ -476,6 +525,12 @@ void popup(int page){
   break;
  }
  PostMessageW(owner,WM_NULL,0,0);menuUp=false;idleLater();
+ if(resumeWheel){
+  int delta=resumeWheel;resumeWheel=0;
+  if(delta<0)lastDismissWheel=GetTickCount64();
+  hover();
+  if(active && (delta>0||level>0))SendMessageW(pad,WM_MOUSEWHEEL,MAKEWPARAM(0,delta),0);
+ }
 }
 bool sameGuid(const GUID& a,const GUID& b){
  if(a.Data1!=b.Data1||a.Data2!=b.Data2||a.Data3!=b.Data3)return false;
@@ -511,6 +566,12 @@ LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
    POINT p;GetCursorPos(&p);
    if(!testing&&!PtInRect(&box,p))return 0;
    auto now=GetTickCount64();
+   if(lastDismissWheel){
+    if(GET_WHEEL_DELTA_WPARAM(wp)<0 && level==0 && now-lastDismissWheel<=430){
+     lastDismissWheel=now;return 0;
+    }
+    lastDismissWheel=0;
+   }
    finishDisplayWrite();
    if(level<0||now-readTime>3000)update(readPanel());
    if(level<0)return 0;
@@ -618,8 +679,10 @@ int runApp(HINSTANCE instance,const wchar_t* cmd){
   for(int i=0;i<4;i++)SendMessageW(pad,WM_MOUSEWHEEL,MAKEWPARAM(MK_CONTROL,-30*direction),0);
   Sleep(300);int restored=readPanel();if(restored!=orig)writePanel(orig);
   Scroll s;bool ok=s.apply(-120,100,5)==0;
-  for(int i=0;i<5;i++)ok&=s.apply(-120,200+i*200,0)==0;
-  ok&=s.apply(-120,1200,0)==101;
+  ok&=s.apply(-60,200,0)==0;
+  ok&=s.apply(-60,500,0)==0;
+  ok&=s.apply(-59,699,0)==0;
+  ok&=s.apply(-1,700,0)==101;
   ok&=s.apply(-120,2400,0)==0 && s.apply(-120,3600,0)==0;
   HMENU m=build(1),m2=build(2);
   ok&=GetMenuItemCount(m)==2&&GetMenuItemID(m,0)==51&&GetMenuItemID(m,1)==50&&GetMenuItemCount(m2)==3&&GetMenuItemID(m2,0)==52&&GetMenuItemID(m2,1)==53&&GetMenuItemID(m2,2)==50;
