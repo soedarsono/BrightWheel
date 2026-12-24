@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="360" height="360" viewBox="0 0 360 360" role="img" aria-labelledby="title">
+  <title id="title">BrightWheel%</title>
+  <defs>
+    <path id="arc" d="M102.92536098 288.07463902a109 109 0 1 1 154.14927804 0"/>
+  </defs>
+  <circle cx="180" cy="180" r="179" fill="#000"/>
+  <text fill="#fff" font-family="Segoe UI,Arial,sans-serif" font-weight="700" font-size="62" letter-spacing="-0.9" text-anchor="middle"><textPath xlink:href="#arc" startOffset="50%">BrightWheel%</textPath></text>
+  <!-- Same radii, half fill and eight strokes as sun(2) in BrightWheel.cpp. -->
+  <g transform="translate(180 211) scale(6.25)">
+    <circle r="5.875" stroke="#fff" stroke-width="2.25" fill="none"/>
+    <path d="M0 -6A6 6 0 0 0 0 6Z" fill="#fff"/>
+    <g stroke="#fff" stroke-width="2.36" stroke-linecap="round">
+      <path transform="rotate(0)" d="M0 -10.3V-13"/>
+      <path transform="rotate(45)" d="M0 -10.3V-13"/>
+      <path transform="rotate(90)" d="M0 -10.3V-13"/>
+      <path transform="rotate(135)" d="M0 -10.3V-13"/>
+      <path transform="rotate(180)" d="M0 -10.3V-13"/>
+      <path transform="rotate(225)" d="M0 -10.3V-13"/>
+      <path transform="rotate(270)" d="M0 -10.3V-13"/>
+      <path transform="rotate(315)" d="M0 -10.3V-13"/>
+    </g>
+  </g>
+</svg>

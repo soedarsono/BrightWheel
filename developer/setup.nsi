@@ -23,12 +23,12 @@ ShowUninstDetails nevershow
 OutFile "MakeRemover.exe"
 SilentInstall silent
 Section
-  WriteUninstaller "$EXEDIR\Uninstall BrightWheel.exe"
+  WriteUninstaller "$EXEDIR\Uninstall.exe"
   IfErrors 0 +2
   SetErrorLevel 1
 SectionEnd
 !else
-OutFile "Install BrightWheel.exe"
+OutFile "Install.exe"
 Page instfiles
 !endif
 UninstPage instfiles
