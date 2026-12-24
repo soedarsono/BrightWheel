@@ -27,9 +27,9 @@ Right-click for More
 | [**Install.exe**](https://github.com/soedarsono/BrightWheel/raw/refs/heads/main/Install.exe) | Install or update BrightWheel. Look for the sun in the system tray. |
 | [**Uninstall.exe**](https://github.com/soedarsono/BrightWheel/raw/refs/heads/main/Uninstall.exe) | Confirm removal of the app and saved settings. |
 
-The installer runs under your Windows account. These downloads are unsigned, so Windows may show **Unknown publisher**.
+BrightWheel uses your laptop's own screen by default. On a desktop, it selects the first monitor that reports adjustable brightness. 
 
-BrightWheel uses your laptop's own screen by default. On a desktop, it selects the first monitor that reports adjustable brightness. Right-click → **Brightness display** to switch monitors or detect displays again. For external monitors, enable **DDC/CI** in the monitor's own menu if available. The monitor, driver and connection must support brightness control.
+For external monitors, enable **DDC/CI** in the monitor's own menu.
 
 ## Low-RAM design
 
