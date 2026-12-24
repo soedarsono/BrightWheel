@@ -205,6 +205,7 @@ pub(super) unsafe fn build_menu(page: usize) -> HMENU {
     let checked = |b: bool| if b { MF_CHECKED } else { 0 };
     let u = ui();
     if page == 0 {
+        add(22, "Turn OFF BrightWheel", 0);
         add(21, "Display settings", 0);
         let sub = CreatePopupMenu();
         DISPLAYS.with_borrow(|d| {
@@ -250,7 +251,6 @@ pub(super) unsafe fn build_menu(page: usize) -> HMENU {
             },
             checked(u.flux),
         );
-        add(22, "Turn OFF BrightWheel", 0);
     } else {
         if page == 1 {
             add(51, "More…", 0)

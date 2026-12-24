@@ -625,13 +625,13 @@ unsafe fn self_test() -> i32 {
     let menu = build_menu(0);
     let short = build_menu(1);
     let more = build_menu(2);
-    let displays = GetSubMenu(menu, 1);
-    let menu_ok = GetMenuItemID(menu, 0) == 21
+    let displays = GetSubMenu(menu, 2);
+    let menu_ok = GetMenuItemID(menu, 0) == 22
+        && GetMenuItemID(menu, 1) == 21
         && !displays.is_null()
         && GetMenuState(displays, 25, MF_BYCOMMAND) != u32::MAX
-        && GetMenuItemID(menu, 9) == 20
-        && GetMenuItemID(menu, 10) == 23
-        && GetMenuItemID(menu, 11) == 22
+        && GetMenuItemID(menu, 10) == 20
+        && GetMenuItemID(menu, 11) == 23
         && GetMenuItemID(short, 0) == 51
         && GetMenuItemID(short, 1) == 50
         && GetMenuItemID(more, 0) == 52

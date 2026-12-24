@@ -425,6 +425,7 @@ HMENU build(int page){
  auto add=[&](UINT i,const wchar_t* text,UINT flag=0){AppendMenuW(m,MF_STRING|flag,i,text);};
  if(page==0){
   int k=strength(minuteNow());
+  add(22,L"Turn OFF BrightWheel");
   add(21,L"Display settings");
   HMENU displays=CreatePopupMenu();
   if(internalAvailable)AppendMenuW(displays,MF_STRING|(selectedExternal<0?MF_CHECKED:0),24,L"Built-in screen");
@@ -440,7 +441,6 @@ HMENU build(int page){
   AppendMenuW(m,MF_SEPARATOR,0,nullptr);
   add(20,L"Start with Windows",starts()?MF_CHECKED:0);
   add(23,!flux?L"Flux mode":paused?L"Flux mode (paused)":k>0?L"Flux mode (warm)":k<0?L"Flux mode (cool)":L"Flux mode (daylight)",flux?MF_CHECKED:0);
-  add(22,L"Turn OFF BrightWheel");
  }else{
   if(page==1)add(51,L"More\x2026");
   else{add(52,L"Restart\x2026");add(53,L"Shut down\x2026");}
@@ -736,9 +736,9 @@ int runApp(HINSTANCE instance,const wchar_t* cmd){
   for(int i=0;i<1440;i++)ok&=(strength(i)-strength((i+1)%1440)>=-34 && strength(i)-strength((i+1)%1440)<=34);
   flux=true;
   HMENU menu=build(0);
-  HMENU displays=GetSubMenu(menu,1);
-  ok&=GetMenuItemID(menu,0)==21 && displays && GetMenuState(displays,25,MF_BYCOMMAND)!=UINT(-1);
-  ok&=GetMenuItemID(menu,9)==20 && GetMenuItemID(menu,10)==23 && GetMenuItemID(menu,11)==22;
+  HMENU displays=GetSubMenu(menu,2);
+  ok&=GetMenuItemID(menu,0)==22 && GetMenuItemID(menu,1)==21 && displays && GetMenuState(displays,25,MF_BYCOMMAND)!=UINT(-1);
+  ok&=GetMenuItemID(menu,10)==20 && GetMenuItemID(menu,11)==23;
   ok&=(GetMenuState(menu,23,MF_BYCOMMAND)&MF_CHECKED)!=0;
   DestroyMenu(menu);
   bool warm=setColor(1000),cool=setColor(-1000),normal=setColor(0);
