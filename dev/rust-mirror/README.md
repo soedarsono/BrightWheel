@@ -1,6 +1,6 @@
 # BrightWheel in Rust
 
-A source-only companion to the [C++ release](../BrightWheel.cpp) for Windows 11 x64. Both use the same Windows APIs, tray icons and Flux schedule. The Rust version uses the standard library and the `windows-sys` bindings. The [installer](../../README.md#install-or-uninstall) ships C++.
+A source-only companion to the [C++ release](../BrightWheel.cpp) for Windows 11 x64. Both use the same Windows APIs, tray icons and Flux schedule. The Rust version uses the standard library and the `windows-sys` bindings. The [installer](../../README.md#launch-install-or-uninstall) ships C++.
 
 ## Follow one scroll
 
@@ -8,10 +8,11 @@ Start at `hover` in [tray.rs](src/tray.rs). It places a transparent input window
 
 | File | What to look for |
 | --- | --- |
-| [src/main.rs](src/main.rs) | Startup, saved settings, the Windows message loop and the hold-at-zero power gesture. The heap cleanup runs before window creation. |
+| [src/main.rs](src/main.rs) | Startup, the Windows message loop and the hold-at-zero power gesture. The heap cleanup runs before window creation. |
+| [src/registry.rs](src/registry.rs) | Saved preferences and startup path checks using the Windows registry API set. |
 | [src/tray.rs](src/tray.rs) | Icon tiers, hover label, menu order and the display picker. |
 | [src/display.rs](src/display.rs) | Laptop panel requests and external monitor controls. A `Drop` implementation releases each physical monitor handle. |
-| [src/display_worker.rs](src/display_worker.rs) | An on-demand thread writes the latest requested external brightness. The tray receives a completion message when the burst ends. |
+| [src/display_worker.rs](src/display_worker.rs) | One on-demand thread discovers and reads external monitors, then coalesces brightness writes during scrolling. |
 | [src/flux.rs](src/flux.rs) | Local time → tint strength → color matrix. Tracks the last applied tint so another app’s filter is preserved. |
 | [build.rs](build.rs) | Compiles the shared [Windows resources](../BrightWheel.rc), including the segment-heap manifest and four icons. |
 | [Cargo.toml](Cargo.toml) · [Cargo.lock](Cargo.lock) | The first selects Windows bindings and release settings. The second pins dependency versions. |
@@ -19,17 +20,17 @@ Start at `hover` in [tray.rs](src/tray.rs). It places a transparent input window
 
 ## How the Rust worker runs
 
-The tray uses a Windows message loop, and the monitor API exposes a blocking write. Here, asynchronous means the tray can accept the next scroll while that write is in progress. The mirror uses a standard-library thread for the duration of a burst. A Tokio runtime or a task per scroll would add scheduling machinery to a device that accepts one write at a time.
+For the built-in panel, the tray calls the LCD interface directly. The first write queries the panel's supported steps. If a hardware key races with wheel input, the next step refreshes the actual level. The external display worker starts on demand when the display picker opens, when an external display needs an update, or when no built-in panel is available.
 
-**Who owns what.** The tray owns `Displays`, the selected monitor, and the loaded driver API. While a burst is active, it also owns a `Worker` with a `JoinHandle`. An `Arc<Mutex<Burst>>` shares four pieces of state with the worker: the newest pending target, the last confirmed hardware value, the last write’s failure flag, and whether the thread has finished its loop. The background thread never draws the label or changes the selected monitor. [Worker source](src/display_worker.rs) · [Display ownership](src/display.rs)
+**Ownership.** The tray keeps a snapshot of each monitor's identity, label and brightness range. An `Inventory` owns the physical handles and driver library. The worker takes exclusive ownership of that inventory while a call runs and puts it back when the burst ends. The inventory drops the handles before unloading the library. [Display ownership](src/display.rs)
 
-**The lock ends before the driver call.** The worker takes the pending target, drops the mutex guard, and calls the Windows function. The tray can acquire the mutex during that call and replace the waiting target. On return, the worker records success or failure and checks the slot again. If a user reverses direction and the pending target already matches the last confirmed value, a redundant write can be skipped. After a failed call the worker still attempts a newer pending request.
+**One pending request.** The worker takes the next request under a mutex and unlocks it before entering the driver. New scroll events replace a pending write with the latest target. At the end of a burst the worker posts `DISPLAY_DONE`. Only the tray draws the label or opens menus. [Worker source](src/display_worker.rs)
 
-**Finishing a burst.** The worker marks the burst done and posts `DISPLAY_WRITE_DONE`. The tray harvests the current worker’s result and updates the level or reads the hardware again after a failure. Input can arrive between the worker marking itself done and the tray receiving the notification. In that case the submission path collects the completed worker and can start a new burst. A late notification simply checks the worker the tray owns at that moment. [Submission and result handling](src/display.rs) · [Message dispatch](src/main.rs)
+**Reconciliation.** A hover shows the cached brightness immediately. If the user scrolls during the read, the tray previews the steps and applies their combined adjustment to the fresh hardware level. Leaving the icon cancels that adjustment. After a failed write the worker reads the actual level before reporting its result. Each wheel event checks for a finished request before calculating its next target, even if the completion message is still in the queue. [Message dispatch](src/main.rs)
 
-**Keeping Win32 handles valid.** Moving a raw handle into a thread does not extend its Windows lifetime. Before closing a monitor or unloading its driver functions, the owner clears pending work and joins its worker. Only the call already inside the driver may need to finish. On the built-in panel the mirror takes the direct LCD path and never creates this worker.
+**Disconnects.** A failed read schedules up to five discovery retries with increasing delays. The selected device's identity survives a disconnect, so a scroll cannot silently switch to the laptop panel. Changing the selection cancels queued work while an in-flight driver call retains its own handles. At exit, the tray shuts down before waiting for that call to return.
 
-The external-display unit test exercises the real dispatch code with a delayed fake driver, including failure recovery, coarse hardware levels, and selection changes. The C++ guide records the [shared benchmark and its limits](../README.md#measured-behavior).
+The simulated display test covers delayed reads and writes, a failed write followed immediately by another step, coarse hardware levels and selection changes.
 
 ## Build and try it
 
@@ -43,6 +44,6 @@ cargo +stable-x86_64-pc-windows-gnu build --release --locked
 .\target\release\brightwheel.exe --displays | Out-Host
 ```
 
-The tests cover scroll timing, the Flux schedule and display ranges. `--displays` lists compatible hardware. To try the tray, exit the installed BrightWheel and run `target\release\brightwheel.exe`. Both builds share preferences and a single-instance lock. For a temporary trial, leave **Start with Windows** as it is. Exit the mirror and open BrightWheel from Start to switch back.
+The tests also cover scroll timing, label formatting, the Flux schedule and brightness ranges. `--displays` lists compatible hardware. To try the tray, exit the installed BrightWheel and run `target\release\brightwheel.exe`. Both builds share preferences and a single-instance lock. For a temporary trial, leave **Start with Windows** as it is. Exit the mirror and open BrightWheel from Start to switch back.
 
 To exercise the panel, menus and tint, exit both tray apps and run `.\target\release\brightwheel.exe --test | Out-Host`. This briefly changes brightness and color and attempts to restore them. [Apache 2.0 license](../../LICENSE.txt)

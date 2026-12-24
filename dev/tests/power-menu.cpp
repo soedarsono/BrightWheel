@@ -8,7 +8,7 @@ static BOOL WINAPI testCursor(POINT* p){*p=pointer;return TRUE;}
 #include "../BrightWheel.cpp"
 #undef GetCursorPos
 
-enum Action { wait, moveAway, wheel, horizontalWheel, rightClick, iconWheel, iconHover, returnToMenu };
+enum Action { wait, moveAway, wheel, horizontalWheel, rightClick, iconWheel, iconHover, returnToMenu, keyboard };
 struct Case {const char* name;int page;Action action;unsigned minMs,maxMs;};
 static const Case cases[]={
  {"Sleep hover back to icon",1,iconHover,500,1400},
@@ -23,6 +23,7 @@ static const Case cases[]={
  {"Settings sideways scroll",0,horizontalWheel,200,1400},
  {"Settings right-click",0,rightClick,200,1400},
  {"Settings pointer departure",0,moveAway,2500,3600},
+ {"Keyboard settings remain open",0,keyboard,3100,4400},
  {"Settings re-entry resets timeout",0,returnToMenu,5500,7200}
 };
 static Action action;
@@ -36,6 +37,9 @@ static void CALLBACK inject(HWND h,UINT,UINT_PTR timer,DWORD){
  }
  if(!menu)return;
  switch(action){
+ case keyboard:
+  if(GetTickCount64()-opened<3100)return;
+  EndMenu();break;
  case iconHover:{
   if(GetTickCount64()-opened<500){
    RECT row={};GetMenuItemRect(nullptr,trackedMenu,0,&row);
@@ -77,6 +81,7 @@ static void CALLBACK inject(HWND h,UINT,UINT_PTR timer,DWORD){
 }
 // Exercise the native menu loop without changing power state or display brightness.
 int main(){
+ initializeDefaults();
  SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);testing=true;displaysKnown=true;
  WNDCLASSW wc={};wc.lpfnWndProc=proc;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"BrightWheelDismissQA";
  if(!RegisterClassW(&wc))return 1;
@@ -91,7 +96,7 @@ int main(){
   if(action!=wait)SetTimer(owner,77,300,inject);
   POINT original={};::GetCursorPos(&original);
   if(action==iconWheel)SetCursorPos(pointer.x,pointer.y);
-  popup(c.page);
+  popup(c.page,action==keyboard);
   if(action==iconWheel)SetCursorPos(original.x,original.y);
   auto elapsed=GetTickCount64()-opened;KillTimer(owner,77);
   printf("%s: %llu ms\n",c.name,elapsed);fflush(stdout);

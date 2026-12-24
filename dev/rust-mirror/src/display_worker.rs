@@ -1,89 +1,147 @@
-//! Serializes external brightness writes. New input replaces the next pending write.
+//! One on-demand thread owns the physical monitors during blocking DDC calls.
+use super::display::{Inventory, Reading, Snapshot};
 use super::*;
-use std::{
-    sync::{Arc, Mutex},
-    thread::{self, JoinHandle},
-};
+use std::sync::{Arc, Mutex};
 
 pub(super) type WriteBrightness = unsafe extern "system" fn(HANDLE, u32) -> i32;
 
-struct Burst {
-    pending: Option<u32>,
-    confirmed: u32,
-    failed: bool,
-    done: bool,
+pub(super) enum Request {
+    Discover,
+    Read(usize),
+    ConfirmMinimum(usize),
+    Write(usize, u32),
 }
 
+pub(super) enum Response {
+    Discovered(Vec<Snapshot>),
+    Sample {
+        index: usize,
+        reading: Option<Reading>,
+        check_minimum: bool,
+    },
+}
+
+impl Request {
+    fn execute(self, devices: &mut Inventory) -> Response {
+        let index = match self {
+            Self::Discover => return Response::Discovered(devices.discover()),
+            Self::Write(index, _) | Self::Read(index) | Self::ConfirmMinimum(index) => index,
+        };
+        let reading = match self {
+            Self::Write(_, raw) => devices.write(index, raw).or_else(|| devices.read(index)),
+            _ => devices.read(index),
+        };
+        Response::Sample {
+            index,
+            reading,
+            check_minimum: matches!(self, Self::ConfirmMinimum(_)),
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    devices: Inventory,
+    pending: Option<Request>,
+    response: Option<Response>,
+    running: bool,
+    publish: bool,
+}
+
+#[derive(Default)]
 pub(super) struct Worker {
-    state: Arc<Mutex<Burst>>,
-    thread: JoinHandle<()>,
+    // Allocate only on the first external query. The UI never holds this lock
+    // across a monitor command, even when a disconnected device stops replying.
+    state: Option<Arc<Mutex<State>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Worker {
-    // The owner must join this thread before releasing either the physical
-    // monitor handle or the library that supplies the write function.
-    pub(super) unsafe fn start(
-        handle: HANDLE,
-        write: WriteBrightness,
-        owner: HWND,
-        confirmed: u32,
-        target: u32,
-    ) -> Option<Self> {
-        let state = Arc::new(Mutex::new(Burst {
-            pending: Some(target),
-            confirmed,
-            failed: false,
-            done: false,
-        }));
-        let shared = Arc::clone(&state);
-        let handle = handle as usize;
-        let owner = owner as usize;
-        let thread = thread::Builder::new()
-            .name("brightness-ddc".into())
-            .spawn(move || {
-                let mut burst = shared.lock().unwrap();
-                while let Some(raw) = burst.pending.take() {
-                    if raw == burst.confirmed && !burst.failed {
-                        continue;
-                    }
-                    drop(burst);
-                    let ok = write(handle as HANDLE, raw) != 0;
-                    burst = shared.lock().unwrap();
-                    burst.failed = !ok;
-                    if ok {
-                        burst.confirmed = raw;
+    pub(super) fn submit(&mut self, request: Request) -> bool {
+        let shared = self.state.get_or_insert_with(Default::default);
+        let mut state = shared.lock().unwrap();
+        state.pending = Some(request);
+        state.response = None;
+        state.publish = true;
+        if state.running {
+            return true;
+        }
+        let owner = ui().owner as usize;
+        let shared = Arc::clone(shared);
+        let launched = std::thread::Builder::new().spawn(move || {
+            let mut state = shared.lock().unwrap();
+            let mut devices = std::mem::take(&mut state.devices);
+            while let Some(request) = state.pending.take() {
+                drop(state);
+                let result = request.execute(&mut devices);
+                state = shared.lock().unwrap();
+                if state.pending.is_none() && state.publish {
+                    state.response = Some(result);
+                }
+            }
+            state.devices = devices;
+            state.running = false;
+            if owner != 0 && state.response.is_some() {
+                unsafe {
+                    if PostMessageW(owner as HWND, DISPLAY_DONE, 0, 0) == 0 {
+                        // Match the native worker if the posted-message queue is full.
+                        SendNotifyMessageW(owner as HWND, DISPLAY_DONE, 0, 0);
                     }
                 }
-                burst.done = true;
-                drop(burst);
-                if owner != 0 {
-                    PostMessageW(owner as HWND, DISPLAY_WRITE_DONE, 0, 0);
-                }
-            })
-            .ok()?;
-        Some(Self { state, thread })
-    }
-
-    pub(super) fn replace_pending(&self, target: u32) -> bool {
-        let mut state = self.state.lock().unwrap();
-        if state.done {
-            return false;
+            }
+        });
+        self.thread = launched.ok();
+        state.running = self.thread.is_some();
+        if !state.running {
+            state.pending = None;
         }
-        state.pending = Some(target);
-        true
+        state.running
     }
 
-    pub(super) fn done(&self) -> bool {
-        self.state.lock().unwrap().done
+    pub(super) fn busy(&self) -> bool {
+        self.state.as_ref().is_some_and(|s| {
+            let state = s.lock().unwrap();
+            state.running || state.response.is_some()
+        })
     }
 
-    pub(super) fn finish(self, cancel_pending: bool) -> (u32, bool) {
-        // During a selection change or teardown only an in-flight call may finish.
-        if cancel_pending {
-            self.state.lock().unwrap().pending = None;
+    pub(super) fn poll(&mut self) -> Option<Response> {
+        let response = self.state.as_ref()?.lock().unwrap().response.take()?;
+        self.thread.take();
+        Some(response)
+    }
+
+    pub(super) fn cancel_pending(&self) {
+        if let Some(shared) = &self.state {
+            let mut state = shared.lock().unwrap();
+            state.pending = None;
+            state.response = None;
+            state.publish = false;
         }
-        self.thread.join().expect("DDC worker panicked");
-        let state = self.state.lock().unwrap();
-        (state.confirmed, state.failed)
+    }
+
+    pub(super) fn shutdown(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        self.cancel_pending();
+        self.state.take();
+        self.thread.take()
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_response(&self) -> bool {
+        self.state
+            .as_ref()
+            .is_some_and(|state| state.lock().unwrap().response.is_some())
+    }
+
+    #[cfg(test)]
+    pub(super) fn fake(devices: Inventory) -> Self {
+        let state = State {
+            devices,
+            ..Default::default()
+        };
+        Self {
+            state: Some(Arc::new(Mutex::new(state))),
+            thread: None,
+        }
     }
 }

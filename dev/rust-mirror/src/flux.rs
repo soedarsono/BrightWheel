@@ -33,6 +33,8 @@ fn tint(k: i32) -> Matrix {
 }
 pub struct Filter {
     _module: Library,
+    start: Switch,
+    initialized: bool,
     read: Get,
     set: Set,
     stop: Switch,
@@ -45,11 +47,10 @@ impl Filter {
         let read = lib.get(c"MagGetFullscreenColorEffect")?;
         let set = lib.get(c"MagSetFullscreenColorEffect")?;
         let stop = lib.get(c"MagUninitialize")?;
-        if start() == 0 {
-            return None;
-        }
         Some(Self {
             _module: lib,
+            start,
+            initialized: false,
             read,
             set,
             stop,
@@ -57,6 +58,15 @@ impl Filter {
         })
     }
     unsafe fn apply(&mut self, k: i32) -> bool {
+        if !self.initialized {
+            if k == 0 {
+                return true;
+            }
+            self.initialized = (self.start)() != 0;
+            if !self.initialized {
+                return false;
+            }
+        }
         let mut current = [0.; 25];
         if (self.read)(&mut current) == 0 {
             return false;
@@ -81,24 +91,27 @@ impl Filter {
 impl Drop for Filter {
     fn drop(&mut self) {
         unsafe {
-            self.apply(0);
-            (self.stop)();
+            if self.applied.is_some() {
+                self.apply(0);
+            }
+            if self.initialized {
+                (self.stop)();
+            }
         }
     }
 }
 pub unsafe fn apply(k: i32) -> bool {
     FILTER.with_borrow_mut(|f| {
-        if k == 0 {
-            let restored = f.as_mut().is_none_or(|api| api.apply(0));
-            if restored {
-                f.take();
-            }
-            return restored;
+        if f.is_none() && k != 0 {
+            *f = Filter::open();
         }
-        if f.is_none() {
-            *f = Filter::open()
+        let Some(api) = f.as_mut() else { return k == 0 };
+        let success = api.apply(k);
+        // Reuse the session while paused. Restarting it on every retry raises resident RAM.
+        if success && k == 0 {
+            f.take();
         }
-        f.as_mut().is_some_and(|api| api.apply(k))
+        success
     })
 }
 thread_local! {
@@ -116,7 +129,10 @@ pub unsafe fn schedule() {
     let u = ui();
     KillTimer(u.owner, 5);
     if !u.flux {
-        apply(0);
+        edit(|u| u.paused = false);
+        if !apply(0) {
+            SetTimer(u.owner, 5, 60000, None);
+        }
         return;
     }
     let (m, sec) = time();

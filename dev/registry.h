@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-// Registry access is brief. Resolve each operation from the Windows system
-// directory and release our loader reference as soon as the operation ends.
+// Prefer the Windows registry API set. The host can already be mapped even
+// when loading the full Advapi32 facade would bring in extra dependencies.
 class Registry {
-    HMODULE module = LoadLibraryExW(L"advapi32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    HMODULE module = LoadLibraryExW(L"api-ms-win-core-registry-l1-1-1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
 public:
-    Registry() = default;
+    Registry() {
+        if (module && GetProcAddress(module, "RegGetValueW") &&
+            GetProcAddress(module, "RegSetKeyValueW") && GetProcAddress(module, "RegDeleteKeyValueW")) return;
+        if (module) FreeLibrary(module);
+        module = LoadLibraryExW(L"advapi32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
     Registry(const Registry&) = delete;
     Registry& operator=(const Registry&) = delete;
     ~Registry() { if (module) FreeLibrary(module); }

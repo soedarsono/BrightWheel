@@ -34,7 +34,7 @@ For external monitors, enable **DDC/CI** in the monitor's own menu.
 
 ## Low-RAM design
 
-BrightWheel peaks at **~4 MB of private commit RAM** (vs 80MB Windows HDR process), and Idle RAM **<0.5 MB**.
+On a Windows 11 laptop with Flux on, BrightWheel peaked at **about 4 MiB of private commit** and used **about 0.5 MiB of private RAM** after 30 seconds idle.
 
 ## Flux mode
 

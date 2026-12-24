@@ -3,13 +3,12 @@ use super::*;
 pub(super) fn rect_tuple(r: RECT) -> (i32, i32, i32, i32) {
     (r.left, r.top, r.right, r.bottom)
 }
-pub(super) unsafe fn cursor() -> POINT {
+pub(super) unsafe fn cursor() -> Option<POINT> {
     let mut p = POINT::default();
-    GetCursorPos(&mut p);
-    p
+    (GetCursorPos(&mut p) != 0).then_some(p)
 }
 pub(super) unsafe fn inside() -> bool {
-    PtInRect(&ui().rect, cursor()) != 0
+    cursor().is_some_and(|p| PtInRect(&ui().rect, p) != 0)
 }
 pub(super) unsafe fn area() -> Option<RECT> {
     let mut r = RECT::default();
@@ -77,14 +76,16 @@ pub(super) unsafe fn update(b: Option<i32>) {
     if new >= 0 && u.added && u.last_tier != t && Shell_NotifyIconW(NIM_MODIFY, &icon_data()) != 0 {
         edit(|u| u.last_tier = t)
     }
-    if u.active {
+    if u.active && !u.meter.is_null() {
         InvalidateRect(u.meter, null(), 0);
     }
 }
 pub(super) unsafe fn leave() {
+    DISPLAYS.with_borrow_mut(|d| d.cancel_steps());
     let u = ui();
     edit(|u| {
         u.active = false;
+        u.checking_minimum = false;
         u.scroll = Scroll::default()
     });
     KillTimer(u.owner, 1);
@@ -98,13 +99,14 @@ pub(super) unsafe fn hover() {
         return;
     }
     let Some(r) = area() else { return };
-    if PtInRect(&r, cursor()) == 0 {
+    if cursor().is_none_or(|p| PtInRect(&r, p) == 0) {
         return;
     }
     KillTimer(u.owner, 6);
     edit(|u| {
         u.rect = r;
         u.active = true;
+        u.relaxed_hover = false;
         u.scroll = Scroll::default()
     });
     SetWindowPos(
@@ -160,9 +162,7 @@ pub(super) unsafe fn paint() {
     let dc = BeginPaint(u.meter, &mut ps);
     let mut r = RECT::default();
     GetClientRect(u.meter, &mut r);
-    SetDCBrushColor(dc, 0x3a3a3a);
-    FillRect(dc, &r, GetStockObject(DC_BRUSH));
-    SetBkMode(dc, TRANSPARENT as i32);
+    SetBkColor(dc, 0x3a3a3a);
     SetTextColor(dc, 0xf6f6f6);
     let font = CreateFontW(
         -((12 * GetDpiForWindow(u.meter) + 48) as i32 / 96),
@@ -181,88 +181,159 @@ pub(super) unsafe fn paint() {
         w!("Segoe UI"),
     );
     let prev = SelectObject(dc, font);
-    let label = if u.level >= 0 {
-        wide(&format!("Brightness: {}%", u.level))
-    } else {
-        wide("Use display settings")
-    };
-    DrawTextW(
+    let mut label = [0u16; 20];
+    let length = label_text(&mut label, u.level);
+    SetBkMode(dc, TRANSPARENT as i32);
+    SetTextAlign(dc, TA_CENTER | TA_TOP);
+    let mut metrics = TEXTMETRICW::default();
+    GetTextMetricsW(dc, &mut metrics);
+    ExtTextOutW(
         dc,
+        r.right / 2,
+        (r.bottom - metrics.tmHeight) / 2,
+        ETO_OPAQUE | ETO_CLIPPED,
+        &r,
         label.as_ptr(),
-        -1,
-        &mut r,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        length as u32,
+        null(),
     );
     SelectObject(dc, prev);
     DeleteObject(font);
     EndPaint(u.meter, &ps);
 }
+#[cfg(test)]
+#[test]
+fn stack_labels_cover_entire_range() {
+    let mut text = [0; 20];
+    let n = label_text(&mut text, -1);
+    assert_eq!(string(&text[..n]), "Use display settings");
+    for level in 0..=100 {
+        let n = label_text(&mut text, level);
+        assert_eq!(string(&text[..n]), format!("Brightness: {level}%"));
+    }
+}
+fn label_text(buffer: &mut [u16; 20], level: i32) -> usize {
+    let text = if level < 0 {
+        "Use display settings"
+    } else {
+        "Brightness: "
+    };
+    for (slot, unit) in buffer.iter_mut().zip(text.encode_utf16()) {
+        *slot = unit;
+    }
+    let mut used = text.len();
+    if level >= 0 {
+        for divisor in [100, 10, 1] {
+            if level >= divisor || divisor == 1 {
+                buffer[used] = u16::from(b'0') + ((level / divisor) % 10) as u16;
+                used += 1;
+            }
+        }
+        buffer[used] = u16::from(b'%');
+        used += 1;
+    }
+    used
+}
+unsafe fn populate_picker(sub: HMENU) {
+    while GetMenuItemCount(sub) > 0 {
+        if DeleteMenu(sub, 0, MF_BYPOSITION) == 0 {
+            break;
+        }
+    }
+    DISPLAYS.with_borrow(|d| {
+        if d.internal {
+            AppendMenuW(
+                sub,
+                if d.using_panel() { MF_CHECKED } else { 0 },
+                24,
+                w!("Built-in screen"),
+            );
+        }
+        if d.scanning {
+            AppendMenuW(sub, MF_GRAYED, 0, w!("Detecting displays…"));
+        } else {
+            for (i, name) in d.labels().enumerate() {
+                AppendMenuW(
+                    sub,
+                    if d.selected == Some(i) { MF_CHECKED } else { 0 },
+                    1000 + i,
+                    name.as_ptr(),
+                );
+            }
+            AppendMenuW(sub, 0, 25, w!("Detect displays again"));
+        }
+    });
+}
+pub(super) unsafe fn open_picker(sub: HMENU) {
+    if sub.is_null() || sub != PICKER.get() {
+        return;
+    }
+    if DISPLAYS.with_borrow(|d| !d.known && !d.scanning) {
+        discover_external();
+        populate_picker(sub);
+    }
+}
+pub(super) unsafe fn refresh_picker() {
+    let sub = PICKER.get();
+    if !sub.is_null() {
+        populate_picker(sub);
+    }
+}
 pub(super) unsafe fn build_menu(page: usize) -> HMENU {
     let m = CreatePopupMenu();
-    let add = |id: usize, label: &str, flag: u32| {
-        AppendMenuW(m, flag, id, wide(label).as_ptr());
+    let add = |id: usize, label: *const u16, flag: u32| {
+        AppendMenuW(m, flag, id, label);
     };
     let checked = |b: bool| if b { MF_CHECKED } else { 0 };
     let u = ui();
     if page == 0 {
-        add(22, "Turn OFF BrightWheel", 0);
-        add(21, "Display settings", 0);
+        add(22, w!("Turn OFF BrightWheel"), 0);
+        add(21, w!("Display settings"), 0);
         let sub = CreatePopupMenu();
-        DISPLAYS.with_borrow(|d| {
-            if d.internal {
-                AppendMenuW(
-                    sub,
-                    checked(d.selected.is_none()),
-                    24,
-                    w!("Built-in screen"),
-                );
-            }
-            for (i, name) in d.labels().enumerate() {
-                AppendMenuW(
-                    sub,
-                    checked(d.selected == Some(i)),
-                    1000 + i,
-                    wide(name).as_ptr(),
-                );
-            }
-        });
-        AppendMenuW(sub, 0, 25, w!("Detect displays again"));
-        add(sub as usize, "Brightness display", MF_POPUP);
-        add(0, "", MF_SEPARATOR);
-        add(0, "Screen brightness", MF_GRAYED);
-        for n in [1, 2, 5, 10] {
-            add(n, &format!("{n}% per step"), checked(n == u.step as usize))
+        populate_picker(sub);
+        add(sub as usize, w!("Brightness display"), MF_POPUP);
+        add(0, w!(""), MF_SEPARATOR);
+        add(0, w!("Screen brightness"), MF_GRAYED);
+        for (n, label) in [
+            (1, w!("1% per step")),
+            (2, w!("2% per step")),
+            (5, w!("5% per step")),
+            (10, w!("10% per step")),
+        ] {
+            add(n, label, checked(n == u.step as usize))
         }
-        add(0, "", MF_SEPARATOR);
-        add(20, "Start with Windows", checked(startup()));
+        add(0, w!(""), MF_SEPARATOR);
+        add(20, w!("Start with Windows"), checked(startup()));
         let k = flux::strength(flux::time().0);
         add(
             23,
             if !u.flux {
-                "Flux mode"
+                w!("Flux mode")
             } else if u.paused {
-                "Flux mode (paused)"
+                w!("Flux mode (paused)")
             } else if k > 0 {
-                "Flux mode (warm)"
+                w!("Flux mode (warm)")
             } else if k < 0 {
-                "Flux mode (cool)"
+                w!("Flux mode (cool)")
             } else {
-                "Flux mode (daylight)"
+                w!("Flux mode (daylight)")
             },
             checked(u.flux),
         );
     } else {
         if page == 1 {
-            add(51, "More…", 0)
+            add(51, w!("More…"), 0)
         } else {
-            add(52, "Restart…", 0);
-            add(53, "Shut down…", 0)
+            add(52, w!("Restart…"), 0);
+            add(53, w!("Shut down…"), 0)
         }
-        add(50, "Sleep", 0)
+        add(50, w!("Sleep"), 0)
     }
     m
 }
 thread_local! {
+    static PICKER: Cell<HMENU> = const { Cell::new(null_mut()) };
+    static KEYBOARD_AT: Cell<Option<POINT>> = const { Cell::new(None) };
     static WAS_ON_ICON: Cell<bool> = const { Cell::new(false) };
     static RESUME_WHEEL: Cell<i32> = const { Cell::new(0) };
     static OUTSIDE_SINCE: Cell<u64> = const { Cell::new(0) };
@@ -284,7 +355,7 @@ fn keep_power_menu(message: u32, delta: i32) -> bool {
 }
 unsafe extern "system" fn tray_wheel(code: i32, msg: usize, data: isize) -> isize {
     if code == HC_ACTION as i32 && matches!(msg as u32, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) {
-        if let Some((anchor, _)) = TRACKED_MENU.get() {
+        if let Some((anchor, deadline)) = TRACKED_MENU.get() {
             let mouse = &*(data as *const MSLLHOOKSTRUCT);
             let on_menu = over_menu_at(mouse.pt);
             let on_icon = !on_menu && PtInRect(&anchor, mouse.pt) != 0;
@@ -293,7 +364,7 @@ unsafe extern "system" fn tray_wheel(code: i32, msg: usize, data: isize) -> isiz
                 if keep_power_menu(msg as u32, delta) {
                     return 1;
                 }
-                if on_icon && msg as u32 == WM_MOUSEWHEEL {
+                if deadline != 0 && on_icon && msg as u32 == WM_MOUSEWHEEL {
                     RESUME_WHEEL.set(delta);
                 }
                 EndMenu();
@@ -307,7 +378,16 @@ unsafe extern "system" fn check_menu(_: HWND, _: u32, _: usize, _: u32) {
     let Some((anchor, deadline)) = TRACKED_MENU.get() else {
         return;
     };
-    let p = cursor();
+    let Some(p) = cursor() else {
+        EndMenu();
+        return;
+    };
+    if let Some(initial) = KEYBOARD_AT.get() {
+        if p.x == initial.x && p.y == initial.y {
+            return;
+        }
+        KEYBOARD_AT.set(None);
+    }
     let over_menu = over_menu_at(p);
     let on_icon = !over_menu && PtInRect(&anchor, p) != 0;
     if !WAS_ON_ICON.replace(on_icon) && on_icon {
@@ -316,7 +396,9 @@ unsafe extern "system" fn check_menu(_: HWND, _: u32, _: usize, _: u32) {
     }
     let now = GetTickCount64();
     if deadline != 0 {
-        if now < deadline && (over_menu || PtInRect(&anchor, p) != 0) {
+        let mut margin = anchor;
+        InflateRect(&mut margin, 5, 5);
+        if now < deadline && (over_menu || PtInRect(&margin, p) != 0) {
             return;
         }
     } else {
@@ -337,7 +419,15 @@ unsafe extern "system" fn filter_menu_input(code: i32, wp: usize, lp: isize) -> 
     if code == MSGF_MENU as i32 && TRACKED_MENU.get().is_some() {
         let msg = &*(lp as *const MSG);
         match msg.message {
-            WM_KEYDOWN => OUTSIDE_SINCE.set(0),
+            WM_KEYDOWN => {
+                OUTSIDE_SINCE.set(0);
+                if TRACKED_MENU
+                    .get()
+                    .is_some_and(|(_, deadline)| deadline == 0)
+                {
+                    KEYBOARD_AT.set(cursor());
+                }
+            }
             WM_RBUTTONDOWN => return 1,
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_RBUTTONUP => {
                 let delta = (msg.wParam >> 16) as i16 as i32;
@@ -345,9 +435,10 @@ unsafe extern "system" fn filter_menu_input(code: i32, wp: usize, lp: isize) -> 
                     return 1;
                 }
                 if msg.message == WM_MOUSEWHEEL
-                    && TRACKED_MENU
-                        .get()
-                        .is_some_and(|(_, deadline)| deadline != 0)
+                    && TRACKED_MENU.get().is_some_and(|(icon, deadline)| {
+                        deadline != 0
+                            && cursor().is_some_and(|p| PtInRect(&icon, p) != 0 && !over_menu_at(p))
+                    })
                 {
                     RESUME_WHEEL.set(delta);
                 }
@@ -359,32 +450,38 @@ unsafe extern "system" fn filter_menu_input(code: i32, wp: usize, lp: isize) -> 
     }
     CallNextHookEx(null_mut(), code, wp, lp)
 }
-pub(super) unsafe fn popup(mut page: usize) {
+pub(super) unsafe fn popup(mut page: usize, keyboard: bool) {
     if ui().menu {
         return;
     }
+    let initial = cursor();
+    let Some(r) = area().or_else(|| {
+        initial.map(|p| RECT {
+            left: p.x,
+            right: p.x + 1,
+            top: p.y,
+            bottom: p.y + 1,
+        })
+    }) else {
+        return;
+    };
     edit(|u| u.menu = true);
     leave();
-    if page == 0 && !DISPLAYS.with_borrow(|d| d.known) {
-        detect()
-    }
-    let p = cursor();
-    let r = area().unwrap_or(RECT {
-        left: p.x,
-        right: p.x,
-        top: p.y,
-        bottom: p.y,
-    });
     let owner = ui().owner;
     SetForegroundWindow(owner);
     loop {
         let m = build_menu(page);
         RESUME_WHEEL.set(0);
         OUTSIDE_SINCE.set(0);
-        let mut anchor = r;
-        InflateRect(&mut anchor, 5, 5);
+        if m.is_null() {
+            break;
+        }
+        if page == 0 {
+            PICKER.set(GetSubMenu(m, 2));
+        }
+        KEYBOARD_AT.set(if keyboard && page == 0 { initial } else { None });
         TRACKED_MENU.set(Some((
-            anchor,
+            r,
             if page == 0 {
                 0
             } else {
@@ -397,18 +494,19 @@ pub(super) unsafe fn popup(mut page: usize) {
             null_mut(),
             GetCurrentThreadId(),
         );
-        WAS_ON_ICON.set(PtInRect(&anchor, cursor()) != 0);
+        WAS_ON_ICON.set(cursor().is_some_and(|p| PtInRect(&r, p) != 0));
         let wheel = SetWindowsHookExW(WH_MOUSE_LL, Some(tray_wheel), GetModuleHandleW(null()), 0);
-        let mut item = 0;
-        if !filter.is_null() && SetTimer(owner, 7, 100, Some(check_menu)) != 0 {
-            item = TrackPopupMenuEx(
-                m,
-                TPM_RETURNCMD | TPM_NONOTIFY | TPM_CENTERALIGN | TPM_BOTTOMALIGN,
-                (r.left + r.right) / 2,
-                r.top - 2,
-                owner,
-                null(),
-            ) as usize;
+        let timer = SetTimer(owner, 7, 100, Some(check_menu));
+        let item = TrackPopupMenuEx(
+            m,
+            TPM_RETURNCMD | TPM_CENTERALIGN | TPM_BOTTOMALIGN,
+            (r.left + r.right) / 2,
+            r.top - 2,
+            owner,
+            null(),
+        ) as usize;
+        PICKER.set(null_mut());
+        if timer != 0 {
             KillTimer(owner, 7);
         }
         if !wheel.is_null() {
@@ -419,6 +517,9 @@ pub(super) unsafe fn popup(mut page: usize) {
             UnhookWindowsHookEx(filter);
         }
         DestroyMenu(m);
+        if KEYBOARD_AT.get().is_some() && item == 0 && ui().added {
+            Shell_NotifyIconW(NIM_SETFOCUS, &icon_data());
+        }
         match item {
             51 => {
                 page = 2;
@@ -450,12 +551,17 @@ pub(super) unsafe fn popup(mut page: usize) {
                     MessageBoxW(owner, w!("Could not save Flux mode."), NAME, MB_OK);
                 }
             }
-            25 => detect(),
+            25 => {
+                clear_recovery();
+                discover_external()
+            }
             24 => {
+                clear_recovery();
                 DISPLAYS.with_borrow_mut(|d| d.select(None));
                 read_level()
             }
             1000.. => {
+                clear_recovery();
                 DISPLAYS.with_borrow_mut(|d| {
                     if item - 1000 < d.labels().count() {
                         d.select(Some(item - 1000))
@@ -473,9 +579,6 @@ pub(super) unsafe fn popup(mut page: usize) {
     idle();
     let delta = RESUME_WHEEL.replace(0);
     if delta != 0 {
-        if delta < 0 {
-            edit(|u| u.last_dismiss_wheel = GetTickCount64());
-        }
         hover();
         if ui().active && (delta > 0 || ui().level > 0) {
             wheel(delta);

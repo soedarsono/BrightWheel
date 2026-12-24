@@ -1,9 +1,9 @@
 //! Built-in LCD control, DDC/CI discovery and percent-to-hardware conversion.
-use super::display_worker::{Worker, WriteBrightness};
+use super::display_worker::{Request, Response, Worker, WriteBrightness};
 use super::*;
 use windows_sys::Win32::Devices::Display::{
     DISPLAYPOLICY_AC, DISPLAYPOLICY_DC, DISPLAY_BRIGHTNESS, IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS,
-    IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS, PHYSICAL_MONITOR,
+    IOCTL_VIDEO_QUERY_SUPPORTED_BRIGHTNESS, IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS, PHYSICAL_MONITOR,
 };
 use windows_sys::Win32::{Storage::FileSystem::*, System::IO::DeviceIoControl};
 type Count = unsafe extern "system" fn(HMONITOR, *mut u32) -> i32;
@@ -34,11 +34,41 @@ impl Api {
 struct Monitor {
     handle: HANDLE,
     close: Close,
-    label: String,
+    info: Snapshot,
+}
+#[derive(Clone)]
+pub(super) struct Snapshot {
+    pub label: Vec<u16>,
     key: String,
+    pub reading: Option<Reading>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Reading {
     low: u32,
     value: u32,
     high: u32,
+}
+
+impl Reading {
+    fn level(self) -> Option<i32> {
+        percent(self.low, self.value, self.high)
+    }
+
+    fn target(self, p: i32) -> Option<u32> {
+        let current = self.level()?;
+        let mut raw = self.low
+            + ((u64::from(self.high - self.low) * p.clamp(0, 100) as u64 + 50) / 100) as u32;
+        if raw == self.value {
+            if p > current && raw < self.high {
+                raw += 1;
+            }
+            if p < current && raw > self.low {
+                raw -= 1;
+            }
+        }
+        Some(raw)
+    }
 }
 impl Drop for Monitor {
     fn drop(&mut self) {
@@ -47,19 +77,29 @@ impl Drop for Monitor {
         }
     }
 }
+// Drop all monitor handles before releasing the DLL containing their close function.
 #[derive(Default)]
-pub struct Displays {
-    worker: Option<Worker>,
+pub(super) struct Inventory {
     monitors: Vec<Monitor>,
     api: Option<Api>,
+}
+// Only the owner of an Inventory uses its Win32 handles. DDC and loader handles
+// are process-wide. The worker transfers exclusive ownership under its mutex.
+unsafe impl Send for Inventory {}
+
+#[derive(Default)]
+pub(super) struct Displays {
+    worker: Worker,
+    monitors: Vec<Snapshot>,
+    diagnostics: Option<Inventory>,
+    steps: Option<u128>,
     pub internal: bool,
     pub selected: Option<usize>,
+    preferred: Option<String>,
+    pub rescan: bool,
+    adjustment: Option<i32>,
     pub known: bool,
-}
-impl Drop for Displays {
-    fn drop(&mut self) {
-        self.finish_worker(true);
-    }
+    pub scanning: bool,
 }
 pub fn percent(low: u32, v: u32, high: u32) -> Option<i32> {
     if high <= low || v < low || v > high {
@@ -68,8 +108,8 @@ pub fn percent(low: u32, v: u32, high: u32) -> Option<i32> {
     let range = u64::from(high - low);
     Some(((u64::from(v - low) * 100 + range / 2) / range) as i32)
 }
-unsafe fn panel(target: Option<i32>) -> Option<i32> {
-    let h = CreateFileW(
+unsafe fn open_panel() -> HANDLE {
+    CreateFileW(
         w!(r"\\.\LCD"),
         0,
         FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -77,7 +117,49 @@ unsafe fn panel(target: Option<i32>) -> Option<i32> {
         OPEN_EXISTING,
         0,
         null_mut(),
+    )
+}
+
+unsafe fn supported_levels() -> u128 {
+    let h = open_panel();
+    if h == INVALID_HANDLE_VALUE {
+        return 0;
+    }
+    let mut values = [0u8; 256];
+    let mut n = 0;
+    let ok = DeviceIoControl(
+        h,
+        IOCTL_VIDEO_QUERY_SUPPORTED_BRIGHTNESS,
+        null(),
+        0,
+        values.as_mut_ptr().cast(),
+        values.len() as u32,
+        &mut n,
+        null_mut(),
     );
+    CloseHandle(h);
+    if ok == 0 || n as usize > values.len() {
+        return 0;
+    }
+    values[..n as usize]
+        .iter()
+        .filter(|&&v| v <= 100)
+        .fold(0u128, |bits, &v| bits | (1u128 << v))
+}
+fn nearest_level(levels: u128, current: i32, target: i32) -> i32 {
+    if levels == 0 || target == current || levels & (1u128 << target) != 0 {
+        return target;
+    }
+    (0i32..=100)
+        .filter(|&v| {
+            levels & (1u128 << v) != 0 && (v - current).signum() == (target - current).signum()
+        })
+        .min_by_key(|&v| ((v - target).abs(), -(v - current).abs()))
+        .unwrap_or(current)
+}
+
+unsafe fn panel(target: Option<i32>) -> Option<i32> {
+    let h = open_panel();
     if h == INVALID_HANDLE_VALUE {
         return None;
     }
@@ -141,7 +223,7 @@ unsafe fn panel(target: Option<i32>) -> Option<i32> {
     result
 }
 unsafe extern "system" fn collect(m: HMONITOR, _: HDC, _: *mut RECT, ctx: isize) -> i32 {
-    let state = &mut *(ctx as *mut Displays);
+    let state = &mut *(ctx as *mut Inventory);
     let api = state.api.as_ref().unwrap();
     let mut info = MONITORINFOEXW::default();
     info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
@@ -183,151 +265,264 @@ unsafe extern "system" fn collect(m: HMONITOR, _: HDC, _: *mut RECT, ctx: isize)
         state.monitors.push(Monitor {
             handle: h,
             close: api.close,
-            label: format!(
-                "{} ({})",
-                if label.is_empty() { "Monitor" } else { &label },
-                state.monitors.len() + 1
-            ),
-            key,
-            low,
-            value,
-            high,
+            info: Snapshot {
+                label: wide(&format!(
+                    "{} ({})",
+                    if label.is_empty() { "Monitor" } else { &label },
+                    state.monitors.len() + 1
+                )),
+                key,
+                reading: Some(Reading { low, value, high }),
+            },
         });
     }
     1
 }
-impl Displays {
-    fn finish_worker(&mut self, cancel_pending: bool) -> Option<(Option<i32>, bool)> {
-        let (confirmed, failed) = self.worker.take()?.finish(cancel_pending);
-        let m = self.monitors.get_mut(self.selected?)?;
-        m.value = confirmed;
-        Some((percent(m.low, confirmed, m.high), failed))
-    }
-
-    pub fn harvest(&mut self) -> Option<(Option<i32>, bool)> {
-        if self.worker.as_ref().is_some_and(Worker::done) {
-            return self.finish_worker(true);
-        }
-        None
-    }
-
-    pub fn select(&mut self, display: Option<usize>) {
-        if self.selected != display {
-            self.finish_worker(true);
-            self.selected = display;
-        }
-    }
-    pub unsafe fn init(&mut self) {
-        self.internal = panel(None).is_some();
-        if !self.internal {
-            self.discover()
-        }
-    }
-    pub unsafe fn discover(&mut self) {
-        self.finish_worker(true);
-        let key = self
-            .selected
-            .and_then(|i| self.monitors.get(i))
-            .map(|m| m.key.clone());
+impl Inventory {
+    pub(super) fn discover(&mut self) -> Vec<Snapshot> {
         self.monitors.clear();
-        self.internal = panel(None).is_some();
-        if self.api.is_none() {
-            self.api = Api::open()
+        unsafe {
+            if self.api.is_none() {
+                self.api = Api::open();
+            }
+            if self.api.is_some() {
+                EnumDisplayMonitors(null_mut(), null(), Some(collect), self as *mut _ as isize);
+            }
         }
-        if self.api.is_some() {
-            EnumDisplayMonitors(null_mut(), null(), Some(collect), self as *mut _ as isize);
-        }
-        self.selected = self
-            .monitors
-            .iter()
-            .position(|m| Some(&m.key) == key.as_ref())
-            .or_else(|| (!self.internal && !self.monitors.is_empty()).then_some(0));
         if self.monitors.is_empty() {
             self.api = None;
-            self.monitors.shrink_to_fit()
+            self.monitors.shrink_to_fit();
         }
-        self.known = true;
+        self.monitors
+            .iter_mut()
+            .map(|m| Snapshot {
+                key: std::mem::take(&mut m.info.key),
+                label: std::mem::take(&mut m.info.label),
+                reading: m.info.reading,
+            })
+            .collect()
     }
-    pub fn labels(&self) -> impl Iterator<Item = &str> {
-        self.monitors.iter().map(|m| m.label.as_str())
-    }
-    pub unsafe fn read(&mut self) -> Option<i32> {
-        if self.worker.as_ref().is_some_and(|w| !w.done()) {
-            let m = self.monitors.get(self.selected?)?;
-            return percent(m.low, m.value, m.high);
-        }
-        self.confirmed_read()
-    }
-    // Hardware diagnostics must observe the physical result, including the
-    // restoration write, even on a slow monitor.
-    pub unsafe fn diagnostic_read(&mut self) -> Option<i32> {
-        self.finish_worker(false);
-        self.confirmed_read()
-    }
-
-    pub unsafe fn confirmed_read(&mut self) -> Option<i32> {
-        self.harvest();
-        if self.worker.is_some() {
+    pub(super) fn read(&mut self, index: usize) -> Option<Reading> {
+        let m = self.monitors.get_mut(index)?;
+        let mut r = Reading {
+            low: 0,
+            value: 0,
+            high: 0,
+        };
+        if unsafe { (self.api.as_ref()?.read)(m.handle, &mut r.low, &mut r.value, &mut r.high) }
+            == 0
+        {
             return None;
         }
-        if let Some(i) = self.selected {
-            let m = self.monitors.get_mut(i)?;
-            let (mut low, mut value, mut high) = (0, 0, 0);
-            if (self.api.as_ref()?.read)(m.handle, &mut low, &mut value, &mut high) == 0 {
-                return None;
+        r.level()?;
+        m.info.reading = Some(r);
+        Some(r)
+    }
+    pub(super) fn write(&mut self, index: usize, raw: u32) -> Option<Reading> {
+        let m = self.monitors.get_mut(index)?;
+        let r = m.info.reading.as_mut()?;
+        if !(r.low..=r.high).contains(&raw)
+            || unsafe { (self.api.as_ref()?.write)(m.handle, raw) } == 0
+        {
+            return None;
+        }
+        r.value = raw;
+        Some(*r)
+    }
+}
+
+impl Displays {
+    fn replace(&mut self, monitors: Vec<Snapshot>) {
+        self.selected = if let Some(key) = &self.preferred {
+            monitors.iter().position(|m| &m.key == key)
+        } else {
+            (!self.internal && !monitors.is_empty()).then_some(0)
+        };
+        if self.selected.is_some() {
+            self.preferred = None;
+        }
+        self.monitors = monitors;
+        self.known = true;
+        self.scanning = false;
+    }
+    pub fn using_panel(&self) -> bool {
+        self.internal && self.selected.is_none() && self.preferred.is_none()
+    }
+    pub unsafe fn refresh_panel(&mut self) {
+        self.steps = None;
+        self.internal = panel(None).is_some();
+    }
+    pub unsafe fn init(&mut self, diagnostic: bool) -> bool {
+        self.refresh_panel();
+        if diagnostic {
+            let mut devices = Inventory::default();
+            self.replace(devices.discover());
+            self.diagnostics = Some(devices);
+            return true;
+        }
+        if self.scanning || self.preferred.is_some() || !self.monitors.is_empty() || !self.internal
+        {
+            return self.discover();
+        }
+        self.known = false;
+        true
+    }
+    pub fn discover(&mut self) -> bool {
+        if self.scanning {
+            self.rescan = true;
+            return true;
+        }
+        if !self.worker.submit(Request::Discover) {
+            return false;
+        }
+        // Keep the disconnected monitor's identity across retries. A pending
+        // gesture must never be redirected to a different screen.
+        if let Some(i) = self.selected.take() {
+            self.preferred = Some(std::mem::take(&mut self.monitors[i].key));
+        }
+        self.adjustment = None;
+        self.monitors = Vec::new();
+        self.scanning = true;
+        true
+    }
+    pub fn labels(&self) -> impl Iterator<Item = &[u16]> {
+        self.monitors.iter().map(|m| m.label.as_slice())
+    }
+    pub fn select(&mut self, display: Option<usize>) {
+        self.preferred = None;
+        if !self.scanning && self.selected != display {
+            self.worker.cancel_pending();
+            self.adjustment = None;
+            self.selected = display;
+            if let Some(i) = display {
+                if self.worker.submit(Request::Read(i)) {
+                    self.adjustment = Some(0);
+                } else {
+                    self.monitors[i].reading = None;
+                }
             }
-            let p = percent(low, value, high)?;
-            (m.low, m.value, m.high) = (low, value, high);
-            Some(p)
-        } else if self.internal {
+        }
+    }
+    pub fn current(&self) -> Option<Reading> {
+        self.monitors.get(self.selected?)?.reading
+    }
+    pub fn poll(&mut self) -> Option<Response> {
+        self.worker.poll()
+    }
+    pub fn apply_result(&mut self, response: Response) -> bool {
+        match response {
+            Response::Discovered(monitors) => self.replace(monitors),
+            Response::Sample { index, reading, .. } => {
+                if self.selected != Some(index) || self.scanning {
+                    return false;
+                }
+                self.monitors[index].reading = reading;
+            }
+        }
+        true
+    }
+    pub fn external_level(&self) -> Option<i32> {
+        self.current()?.level()
+    }
+    pub unsafe fn read(&mut self) -> Option<i32> {
+        if let Some(i) = self.selected {
+            if let Some(devices) = self.diagnostics.as_mut() {
+                self.monitors[i].reading = devices.read(i);
+            } else if !self.scanning && !self.worker.busy() {
+                if !self.worker.submit(Request::Read(i)) {
+                    return None;
+                }
+                self.adjustment = Some(0);
+            }
+            self.external_level()
+        } else if self.using_panel() {
             panel(None)
         } else {
             None
         }
     }
-    pub unsafe fn write(&mut self, p: i32) -> Option<i32> {
+    pub fn read_pending(&self) -> bool {
+        self.adjustment.is_some()
+    }
+    pub fn defer(&mut self, change: i32) {
+        if let Some(steps) = &mut self.adjustment {
+            *steps = (*steps + change).clamp(-100, 100);
+        }
+    }
+    pub fn cancel_steps(&mut self) {
+        if self.read_pending() {
+            self.adjustment = Some(0);
+        }
+    }
+    pub fn take_adjustment(&mut self) -> i32 {
+        self.adjustment.take().unwrap_or(0)
+    }
+    pub fn rounded_above_min(&self) -> bool {
+        self.current()
+            .is_some_and(|r| r.value > r.low && r.level() == Some(0))
+    }
+    pub fn confirm_minimum(&mut self) -> bool {
+        self.selected.is_some_and(|i| {
+            !self.scanning && !self.worker.busy() && self.worker.submit(Request::ConfirmMinimum(i))
+        })
+    }
+    pub fn at_min(&self) -> bool {
+        self.current().is_some_and(|r| r.value == r.low)
+    }
+    fn target(&mut self, current: i32, p: i32) -> Option<u32> {
+        if self.selected.is_some() {
+            return self.current()?.target(p);
+        }
+        let levels = *self
+            .steps
+            .get_or_insert_with(|| unsafe { supported_levels() });
+        Some(nearest_level(levels, current, p) as u32)
+    }
+    pub unsafe fn write(&mut self, current: i32, p: i32) -> Option<i32> {
+        if self.scanning && self.selected.is_some() {
+            return self.external_level();
+        }
+        let raw = self.target(current, p)?;
         if let Some(i) = self.selected {
-            if self.harvest().is_some_and(|(_, failed)| failed) {
-                self.confirmed_read()?;
+            if let Some(devices) = self.diagnostics.as_mut() {
+                self.monitors[i].reading = Some(devices.write(i, raw)?);
+            } else {
+                if !self.worker.submit(Request::Write(i, raw)) {
+                    return None;
+                }
+                self.monitors[i].reading.as_mut()?.value = raw;
             }
-            let m = self.monitors.get_mut(i)?;
-            let current = percent(m.low, m.value, m.high)?;
-            let mut raw =
-                m.low + ((u64::from(m.high - m.low) * p.clamp(0, 100) as u64 + 50) / 100) as u32;
-            if raw == m.value {
-                if p > current && raw < m.high {
-                    raw += 1
-                }
-                if p < current && raw > m.low {
-                    raw -= 1
-                }
+            self.external_level()
+        } else if self.using_panel() {
+            if raw as i32 == current {
+                Some(current)
+            } else {
+                panel(Some(raw as i32))
             }
-            if let Some(worker) = &self.worker {
-                if worker.replace_pending(raw) {
-                    m.value = raw;
-                    return percent(m.low, raw, m.high);
-                }
-                // The worker finished between harvest and enqueue. Recompute
-                // against its confirmed value before starting another burst.
-                if self.finish_worker(true)?.1 {
-                    self.confirmed_read()?;
-                }
-                return self.write(p);
-            }
-            self.worker = Some(Worker::start(
-                m.handle,
-                self.api.as_ref()?.write,
-                ui().owner,
-                m.value,
-                raw,
-            )?);
-            m.value = raw;
-            percent(m.low, raw, m.high)
-        } else if self.internal {
-            panel(Some(p))
         } else {
             None
         }
+    }
+    pub fn diagnostic_target(&mut self, current: i32, delta: i32) -> Option<i32> {
+        let raw = self.target(current, (current + delta).clamp(0, 100))?;
+        if let Some(r) = self.current() {
+            percent(r.low, raw, r.high)
+        } else {
+            Some(raw as i32)
+        }
+    }
+    pub unsafe fn restore(&mut self, orig: i32, raw: Option<Reading>) -> bool {
+        if let (Some(i), Some(devices), Some(raw)) = (self.selected, self.diagnostics.as_mut(), raw)
+        {
+            if devices.read(i) == Some(raw) {
+                return true;
+            }
+            return devices.write(i, raw.value).is_some() && devices.read(i) == Some(raw);
+        }
+        panel(None) == Some(orig) || (panel(Some(orig)).is_some() && panel(None) == Some(orig))
+    }
+    pub fn release(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        self.worker.shutdown()
     }
     pub fn report(&self) {
         println!(
@@ -340,17 +535,18 @@ impl Displays {
             self.monitors.len()
         );
         for (i, m) in self.monitors.iter().enumerate() {
-            println!(
-                "Display {}: range {}..{}, current {}",
-                i + 1,
-                m.low,
-                m.high,
-                m.value
-            )
+            if let Some(r) = m.reading {
+                println!(
+                    "Display {}: range {}..{}, current {}",
+                    i + 1,
+                    r.low,
+                    r.high,
+                    r.value
+                )
+            }
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -359,6 +555,7 @@ mod tests {
     static HARDWARE: AtomicU32 = AtomicU32::new(6);
     static WRITES: AtomicU32 = AtomicU32::new(0);
     static FAIL: AtomicU32 = AtomicU32::new(7);
+    static HOLD_READ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     static HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
     fn wait_for(mut ready: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(4);
@@ -375,6 +572,10 @@ mod tests {
         0
     }
     unsafe extern "system" fn read(_: HANDLE, low: *mut u32, v: *mut u32, high: *mut u32) -> i32 {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while HOLD_READ.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         *low = 2;
         *v = HARDWARE.load(Ordering::Acquire);
         *high = 10;
@@ -409,54 +610,143 @@ mod tests {
             write,
             close,
         };
+        let info = Snapshot {
+            label: wide("Test"),
+            key: "id".into(),
+            reading: Some(Reading {
+                low: 2,
+                value: 6,
+                high: 10,
+            }),
+        };
         let monitor = Monitor {
             handle: null_mut(),
             close,
-            label: "Test".into(),
-            key: "id".into(),
-            low: 0,
-            value: 0,
-            high: 0,
+            info: info.clone(),
         };
         let mut d = Displays {
-            worker: None,
-            monitors: vec![monitor],
-            api: Some(api),
+            worker: Worker::fake(Inventory {
+                monitors: vec![monitor],
+                api: Some(api),
+            }),
+            monitors: vec![info],
             selected: Some(0),
-            internal: false,
             known: true,
+            ..Default::default()
+        };
+        let harvest = |d: &mut Displays| {
+            wait_for(|| d.poll().is_some_and(|result| d.apply_result(result)));
+            d.external_level()
         };
         unsafe {
-            assert_eq!(d.read(), Some(50));
-            assert_eq!(d.write(51), Some(63)); // one hardware tick on a coarse display
+            assert_eq!(d.write(50, 51), Some(63));
             wait_for(|| WRITES.load(Ordering::Acquire) == 1);
-            assert_eq!(d.write(80), Some(75));
-            assert_eq!(d.write(100), Some(100));
-            assert_eq!(d.read(), Some(100)); // optimistic while the first write is blocked
-            assert_eq!(d.confirmed_read(), None);
+            assert_eq!(d.write(63, 80), Some(75));
+            assert_eq!(d.write(75, 100), Some(100));
+            assert_eq!(d.read(), Some(100));
+            assert!(!d.confirm_minimum());
             assert_eq!(HARDWARE.load(Ordering::Acquire), 6);
             HOLD.store(false, Ordering::Release);
-            wait_for(|| d.worker.as_ref().unwrap().done());
-            assert_eq!(d.harvest(), Some((Some(100), false)));
-            assert_eq!(WRITES.load(Ordering::Acquire), 2); // intermediate failure, latest succeeds
+            assert_eq!(harvest(&mut d), Some(100));
+            assert_eq!(WRITES.load(Ordering::Acquire), 2);
             assert_eq!(HARDWARE.load(Ordering::Acquire), 10);
-
             FAIL.store(2, Ordering::Relaxed);
-            assert_eq!(d.write(0), Some(0));
-            assert_eq!(d.confirmed_read(), None);
-            wait_for(|| d.worker.as_ref().unwrap().done());
-            assert_eq!(d.harvest(), Some((Some(100), true)));
-            assert_eq!(d.confirmed_read(), Some(100));
-
-            assert_eq!(d.write(75), Some(75));
-            wait_for(|| WRITES.load(Ordering::Acquire) == 4);
-            assert_eq!(d.write(50), Some(50));
-            d.select(None); // finish active write, discard pending write
+            assert_eq!(d.write(100, 0), Some(0));
+            assert!(!d.confirm_minimum());
+            assert_eq!(harvest(&mut d), Some(100));
+            // A failed write can finish before the posted completion is handled.
+            // The next wheel event must derive its target from the readback.
+            HARDWARE.store(6, Ordering::Release);
+            assert_eq!(d.read(), Some(100)); // hover returns immediately
+            assert_eq!(harvest(&mut d), Some(50));
+            FAIL.store(7, Ordering::Release);
+            assert_eq!(d.write(50, 60), Some(63));
+            wait_for(|| d.worker.has_response());
+            FAIL.store(999, Ordering::Release);
+            DISPLAYS.with_borrow_mut(|slot| *slot = d);
+            edit(|u| {
+                u.test = true;
+                u.active = true;
+                u.step = 10;
+                u.level = 63;
+            });
+            wheel(120);
+            assert_eq!(ui().level, 63); // A stale target would produce 75%.
+            d = DISPLAYS.with_borrow_mut(std::mem::take);
+            assert_eq!(harvest(&mut d), Some(63));
+            // The monitor changed independently while the hover was inactive.
+            // Queue one +10 step behind the read of its actual 25% level.
+            HARDWARE.store(4, Ordering::Release);
+            HOLD_READ.store(true, Ordering::Release);
+            assert_eq!(d.read(), Some(63));
+            DISPLAYS.with_borrow_mut(|slot| *slot = d);
+            wheel(120);
+            assert_eq!(ui().level, 73); // immediate preview
+            HOLD_READ.store(false, Ordering::Release);
+            wait_for(|| DISPLAYS.with_borrow(|d| d.worker.has_response()));
+            finish_display();
+            d = DISPLAYS.with_borrow_mut(std::mem::take);
+            assert_eq!(harvest(&mut d), Some(38));
+            assert_eq!(HARDWARE.load(Ordering::Acquire), 5);
+            UI.set(Ui::default());
+            HOLD.store(true, Ordering::Release);
+            assert_eq!(d.write(38, 75), Some(75));
+            wait_for(|| WRITES.load(Ordering::Acquire) == 7);
+            assert_eq!(d.write(75, 50), Some(50));
+            d.select(None);
+            let thread = d.release();
+            assert_eq!(RELEASED.load(Ordering::Acquire), 0);
+            HOLD.store(false, Ordering::Release);
+            if let Some(thread) = thread {
+                thread.join().unwrap();
+            }
+            wait_for(|| RELEASED.load(Ordering::Acquire) == 1);
             assert_eq!(HARDWARE.load(Ordering::Acquire), 8);
-            assert_eq!(WRITES.load(Ordering::Acquire), 4);
-            assert_eq!(RELEASED.load(Ordering::Relaxed), 0);
+            assert_eq!(WRITES.load(Ordering::Acquire), 7);
         }
-        drop(d);
-        assert_eq!(RELEASED.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn unplug_does_not_redirect_scroll_to_another_screen() {
+        let mut d = Displays {
+            internal: true,
+            preferred: Some("selected".into()),
+            ..Default::default()
+        };
+        let other = Snapshot {
+            key: "other".into(),
+            label: wide("Other"),
+            reading: None,
+        };
+        d.replace(vec![other.clone()]);
+        assert!(!d.using_panel());
+        assert_eq!(d.selected, None);
+        let selected = Snapshot {
+            key: "selected".into(),
+            label: wide("Selected"),
+            reading: None,
+        };
+        d.replace(vec![other, selected]);
+        assert_eq!(d.selected, Some(1));
+        d.select(None);
+        assert!(d.using_panel());
+    }
+
+    #[test]
+    fn coarse_panel_steps_and_raw_zero() {
+        let levels = (1u128 << 40) | (1u128 << 50) | (1u128 << 60);
+        assert_eq!(nearest_level(levels, 40, 45), 50);
+        assert_eq!(nearest_level(levels, 60, 55), 50);
+        assert_eq!(nearest_level(levels, 40, 55), 60);
+        assert_eq!(nearest_level(levels, 60, 45), 40);
+        assert_eq!(nearest_level(levels, 60, 62), 60);
+        assert_eq!(nearest_level(0, 40, 45), 45);
+        let tick = Reading {
+            low: 0,
+            value: 1,
+            high: 1000,
+        };
+        assert_eq!(tick.level(), Some(0));
+        assert_eq!(tick.target(0), Some(0));
     }
 }

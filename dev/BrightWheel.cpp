@@ -23,186 +23,27 @@ constexpr UINT trayMsg=WM_APP+12;
 const GUID currentBrightness={0x8ffee2c6,0x2d01,0x46be,{0xad,0xb9,0x39,0x8a,0xdd,0xc5,0xb4,0xff}};
 HWND owner,pad,meter;
 HICON icons[4];
-int level=-1,step=5,lastTier=-1;
+int level,step,lastTier;
 DWORD taskbar;
 bool active=false,menuUp=false,added=false,testing=false;
+bool panelDirty=false,firstHoverCheck=false;
 ULONGLONG readTime=0;
-NOTIFYICONDATAW ni={sizeof(ni)};
+NOTIFYICONDATAW ni;
 RECT box;
-// The laptop LCD exposes percentage control directly. Only adjust the active power source.
-int panel(int target=-1){
- HANDLE f=CreateFileW(L"\\\\.\\LCD",0,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,0,nullptr);
- if(f==INVALID_HANDLE_VALUE)return -1;
- DISPLAY_BRIGHTNESS d={};DWORD n=0;
- int b=-1;
- if(DeviceIoControl(f,IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS,nullptr,0,&d,sizeof d,&n,nullptr)&&n>=sizeof d){
-  bool ac=d.ucDisplayPolicy==DISPLAYPOLICY_AC;
-  if(d.ucDisplayPolicy!=DISPLAYPOLICY_DC&&!ac){
-   SYSTEM_POWER_STATUS s={};ac=GetSystemPowerStatus(&s)&&s.ACLineStatus==1;
-  }
-  b=ac?d.ucACBrightness:d.ucDCBrightness;
-  if(target>=0){
-   d.ucDisplayPolicy=ac?DISPLAYPOLICY_AC:DISPLAYPOLICY_DC;
-   if(ac)d.ucACBrightness=target;else d.ucDCBrightness=target;
-   b=DeviceIoControl(f,IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS,&d,sizeof d,nullptr,0,&n,nullptr)?target:-1;
-  }
- }
- CloseHandle(f);return b<=100?b:-1;
-}
-// Query external displays only on discovery, resume, or a topology change.
-// These Windows APIs are optional and only needed while a compatible device is in use.
-struct MonitorApi {
- HMODULE module;
- decltype(&GetNumberOfPhysicalMonitorsFromHMONITOR) count;
- decltype(&GetPhysicalMonitorsFromHMONITOR) enumerate;
- decltype(&GetMonitorBrightness) read;
- decltype(&SetMonitorBrightness) write;
- decltype(&DestroyPhysicalMonitor) close;
-};
-MonitorApi monitorApi={};
-
 template<class Function>
 Function systemProc(HMODULE module,const char* name){
  return reinterpret_cast<Function>(reinterpret_cast<void*>(GetProcAddress(module,name)));
 }
 #include "registry.h"
-#include "monitor-worker.h"
-
-bool loadMonitorApi(){
- if(monitorApi.module)return true;
- MonitorApi api={};
- api.module=LoadLibraryExW(L"Dxva2.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
- if(!api.module)return false;
- api.count=systemProc<decltype(api.count)>(api.module,"GetNumberOfPhysicalMonitorsFromHMONITOR");
- api.enumerate=systemProc<decltype(api.enumerate)>(api.module,"GetPhysicalMonitorsFromHMONITOR");
- api.read=systemProc<decltype(api.read)>(api.module,"GetMonitorBrightness");
- api.write=systemProc<decltype(api.write)>(api.module,"SetMonitorBrightness");
- api.close=systemProc<decltype(api.close)>(api.module,"DestroyPhysicalMonitor");
- if(!api.count||!api.enumerate||!api.read||!api.write||!api.close){FreeLibrary(api.module);return false;}
- monitorApi=api;
- return true;
-}
-void unloadMonitorApi(){
- if(monitorApi.module)FreeLibrary(monitorApi.module);
- monitorApi={};
-}
-struct ExternalDisplay {
- HANDLE handle;
- DWORD minimum, maximum, lastValue;
- wchar_t key[128],label[2*PHYSICAL_MONITOR_DESCRIPTION_SIZE+24];
-};
-ExternalDisplay* externalDisplays=nullptr;
-size_t externalCount=0;
-int selectedExternal=-1;
-bool internalAvailable=false, displaysKnown=false;
-constexpr UINT firstExternal=1000;
-
-int brightnessPercent(DWORD minimum,DWORD current,DWORD maximum){
- if(maximum<=minimum || current<minimum || current>maximum)return -1;
- const auto range=static_cast<unsigned long long>(maximum)-minimum;
- return int(((current-minimum)*100ULL+range/2)/range);
-}
-DWORD brightnessUnits(DWORD minimum,DWORD maximum,int percent){
- return minimum+DWORD(((maximum-minimum)*static_cast<unsigned long long>(clamp(percent,0,100))+50)/100);
-}
-MonitorWorker monitorWorker;
-bool displayWritePending=false;
-void retireDisplayWrites(){
- monitorWorker.retire();
- displayWritePending=false;
-}
-void releaseDisplays(){
- retireDisplayWrites();
- for(size_t i=0;i<externalCount;i++)monitorApi.close(externalDisplays[i].handle);
- if(externalDisplays)HeapFree(GetProcessHeap(),0,externalDisplays);
- externalDisplays=nullptr;
- externalCount=0;
- selectedExternal=-1;
- displaysKnown=false;
-}
-BOOL CALLBACK collectDisplays(HMONITOR monitor,HDC,LPRECT,LPARAM){
- MONITORINFOEXW info={};info.cbSize=sizeof(info);
- DWORD count=0;
- if(!GetMonitorInfoW(monitor,&info) || !monitorApi.count(monitor,&count) || !count || count>256)return TRUE;
- auto* monitors=static_cast<PHYSICAL_MONITOR*>(HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,count*sizeof(PHYSICAL_MONITOR)));
- if(!monitors)return TRUE;
- if(!monitorApi.enumerate(monitor,count,monitors)){HeapFree(GetProcessHeap(),0,monitors);return TRUE;}
- for(DWORD i=0;i<count;i++){
-  const auto& physical=monitors[i];
-  DWORD low=0,high=0,value=0;
-  if(!monitorApi.read(physical.hPhysicalMonitor,&low,&value,&high) || brightnessPercent(low,value,high)<0){
-   monitorApi.close(physical.hPhysicalMonitor);
-   continue;
-  }
-  const size_t bytes=(externalCount+1)*sizeof(ExternalDisplay);
-  auto heap=GetProcessHeap();
-  auto* enlarged=static_cast<ExternalDisplay*>(externalDisplays
-      ? HeapReAlloc(heap,0,externalDisplays,bytes) : HeapAlloc(heap,0,bytes));
-  if(!enlarged){monitorApi.close(physical.hPhysicalMonitor);continue;}
-  externalDisplays=enlarged;
-  auto& entry=externalDisplays[externalCount++];
-  entry={};entry.handle=physical.hPhysicalMonitor;entry.minimum=low;entry.maximum=high;entry.lastValue=value;
-  const wchar_t* description=physical.szPhysicalMonitorDescription[0]?physical.szPhysicalMonitorDescription:L"Monitor";
-  size_t used=0;
-  for(size_t j=0;j<PHYSICAL_MONITOR_DESCRIPTION_SIZE && description[j];j++){
-   if(description[j]==L'&')entry.label[used++]=L'&';
-   entry.label[used++]=description[j];
-  }
-  Text(entry.label+used,_countof(entry.label)-used).append(L" (").number(externalCount).character(L')');
-  DISPLAY_DEVICEW device={};device.cb=sizeof(device);
-  EnumDisplayDevicesW(info.szDevice,i,&device,EDD_GET_DEVICE_INTERFACE_NAME);
-  if(device.DeviceID[0])lstrcpynW(entry.key,device.DeviceID,_countof(entry.key));
-  else Text(entry.key).append(info.szDevice).character(L'/').number(i);
- }
- HeapFree(GetProcessHeap(),0,monitors);
- return TRUE;
-}
-void discoverDisplays(){
- wchar_t previous[128]={};
- if(selectedExternal>=0)Text(previous).append(externalDisplays[selectedExternal].key);
- releaseDisplays();
- internalAvailable=panel()>=0;
- if(loadMonitorApi())EnumDisplayMonitors(nullptr,nullptr,collectDisplays,0);
- if(!externalCount)unloadMonitorApi();
- for(size_t i=0;i<externalCount;i++){
-  if(sameText(externalDisplays[i].key,previous)){selectedExternal=int(i);break;}
- }
- if(selectedExternal<0 && !internalAvailable && externalCount)selectedExternal=0;
- displaysKnown=true;
-}
-int readPanel(){
- if(selectedExternal<0)return internalAvailable?panel():-1;
- auto& display=externalDisplays[selectedExternal];
- if(displayWritePending)return brightnessPercent(display.minimum,display.lastValue,display.maximum);
- DWORD low=0,value=0,high=0;
- if(!monitorApi.read(display.handle,&low,&value,&high))return -1;
- int result=brightnessPercent(low,value,high);
- if(result>=0){display.minimum=low;display.maximum=high;display.lastValue=value;}
- return result;
-}
-int writePanelValue(int percent){
- if(selectedExternal<0)return internalAvailable?panel(percent):-1;
- auto& display=externalDisplays[selectedExternal];
- DWORD raw=brightnessUnits(display.minimum,display.maximum,percent);
- // A one-percent wheel step must also move panels with coarse hardware levels.
- if(raw==display.lastValue){
-  int current=brightnessPercent(display.minimum,raw,display.maximum);
-  if(percent>current && raw<display.maximum)++raw;
-  if(percent<current && raw>display.minimum)--raw;
- }
- // The diagnostic harness sends synchronous input without a message loop.
- if(testing){
-  if(!monitorApi.write(display.handle,raw))return -1;
- }else{
-  displayWritePending=monitorWorker.submit(owner,display.handle,monitorApi.write,raw);
-  if(!displayWritePending)return -1;
- }
- display.lastValue=raw;
- return brightnessPercent(display.minimum,raw,display.maximum);
-}
-bool writePanel(int percent){return writePanelValue(percent)>=0;}
-bool powerMenuReady(){return !displayWritePending && readPanel()==0;}
+#include "displays.h"
 constexpr auto prefs=L"Software\\BrightWheel";
+// Keep writable globals in one zero-filled section. Set the nonzero defaults
+// explicitly before any startup path, including hardware diagnostics.
+void initializeDefaults(){
+ level=lastTier=selectedExternal=-1;
+ step=5;
+ ni.cbSize=sizeof(ni);
+}
 bool flux=false,paused=false,initialized=false,ours=false;
 MAGCOLOREFFECT applied={};
 MAGCOLOREFFECT neutral(){
@@ -248,6 +89,10 @@ ColorApi colorApi={};
 
 bool startColor(){
  if(initialized)return true;
+ if(colorApi.module){
+  initialized=colorApi.start()!=FALSE;
+  return initialized;
+ }
  ColorApi api={};
  api.module=LoadLibraryExW(L"Magnification.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
  if(!api.module)return false;
@@ -255,9 +100,10 @@ bool startColor(){
  api.stop=systemProc<decltype(api.stop)>(api.module,"MagUninitialize");
  api.read=systemProc<decltype(api.read)>(api.module,"MagGetFullscreenColorEffect");
  api.write=systemProc<decltype(api.write)>(api.module,"MagSetFullscreenColorEffect");
- if(!api.start||!api.stop||!api.read||!api.write||!api.start()){FreeLibrary(api.module);return false;}
- colorApi=api;initialized=true;
- return true;
+ if(!api.start||!api.stop||!api.read||!api.write){FreeLibrary(api.module);return false;}
+ colorApi=api;
+ initialized=api.start()!=FALSE;
+ return initialized;
 }
 bool setColor(int k){
  if(!initialized&&!k)return true;
@@ -277,28 +123,44 @@ bool setColor(int k){
  if(!k)ours=false;
  return true;
 }
-void endColor(){
+void releaseColorApi(){
  if(initialized){
-  setColor(0);
-  colorApi.stop();
-  FreeLibrary(colorApi.module);
-  colorApi={};initialized=false;ours=false;
+  if(!colorApi.stop())return;
+  initialized=false;
  }
+ if(colorApi.module){
+  FreeLibrary(colorApi.module);
+  colorApi={};ours=false;
+ }
+}
+void endColor(){
+ if(ours)setColor(0);
+ releaseColorApi();
 }
 int minuteNow(){
  SYSTEMTIME t;GetLocalTime(&t);return 60*t.wHour+t.wMinute;
 }
+bool applyScheduledColor(int k){
+ // Restarting the session on each paused retry faults in extra private pages.
+ // Keep it until neutral, including while restoration still needs a retry.
+ if(!setColor(k))return false;
+ if(!k)releaseColorApi();
+ return true;
+}
 void schedule(){
  KillTimer(owner,5);
- paused=false;
- if(!flux){endColor();return;}
- int m=minuteNow(),k=strength(m);
- paused=!setColor(k);
- if(!k&&!paused)endColor();
+ int m=minuteNow(),k=flux?strength(m):0;
+ bool success=applyScheduledColor(k);
+ paused=flux&&!success;
+ if(!success){
+  SetTimer(owner,5,60000,nullptr);
+  return;
+ }
+ if(!flux)return;
  int delay=1;
  while(delay<30&&strength((m+delay)%1440)==k)++delay;
  SYSTEMTIME t;GetLocalTime(&t);
- SetTimer(owner,5,paused?60000:delay*60000-t.wSecond*1000,nullptr);
+ SetTimer(owner,5,delay*60000-t.wSecond*1000,nullptr);
 }
 void toggleFlux(){
  DWORD value=!flux;
@@ -337,34 +199,40 @@ void addTray(){
 }
 struct Scroll{
  int carry=0,amount=0;ULONGLONG last=0,since=0;
- int apply(int delta,ULONGLONG now,int value){
-  if(now-last>430 || delta>0 || value!=0){since=0;amount=0;}
+ int ticks(int delta,ULONGLONG now){
   if(now-last>430 || (carry!=0 && (delta>0)!=(carry>0)))carry=0;
   last=now;
+  carry+=delta;
+  int whole=carry/WHEEL_DELTA;
+  carry%=WHEEL_DELTA;
+  return whole;
+ }
+ int apply(int delta,ULONGLONG now,int value){
+  if(now-last>430 || delta>0 || value!=0){since=0;amount=0;}
   if(delta<0 && value==0){
+   last=now;
    if(!since)since=now;
    amount-=delta;carry=0;
    if(now-since>=500 && amount>=180){since=0;amount=0;return 101;}
    return 0;
   }
-  carry+=delta;int n=carry/120;carry%=120;
-  return clamp(value+n*step,0,100);
+  return clamp(value+ticks(delta,now)*step,0,100);
  }
 } scroll;
-// After a downward wheel dismisses the menu, wait for that gesture to end.
-ULONGLONG lastDismissWheel=0;
 
 // Tell Windows when the launch/menu resources have gone cold. No idle polling.
 void idleLater(){
  if(!testing)SetTimer(owner,6,30000,nullptr);
 }
 void leave(){
+ cancelPowerCheck();
+ cancelDisplaySteps();
  idleLater();
  active=false;KillTimer(owner,1);ShowWindow(pad,SW_HIDE);ShowWindow(meter,SW_HIDE);scroll={};
 }
 void hover(){
- POINT p;GetCursorPos(&p);
- if(active||menuUp||!area(box)||!PtInRect(&box,p))return;
+ POINT p={};
+ if(active||menuUp||!GetCursorPos(&p)||!area(box)||!PtInRect(&box,p))return;
  KillTimer(owner,6);active=true;scroll={};
  SetWindowPos(pad,HWND_TOPMOST,box.left,box.top,box.right-box.left,box.bottom-box.top,SWP_NOACTIVATE|SWP_SHOWWINDOW);
  update(readPanel());
@@ -377,24 +245,34 @@ void hover(){
  SetWindowPos(meter,HWND_TOPMOST,x,y,w,h,SWP_NOACTIVATE|SWP_SHOWWINDOW);
  TRACKMOUSEEVENT track={sizeof(track),TME_LEAVE,pad,0};
  TrackMouseEvent(&track);
+ firstHoverCheck=true;
  SetTimer(owner,1,360,nullptr);
 }
 void paint(){
- PAINTSTRUCT ps;HDC out=BeginPaint(meter,&ps);RECT rc;GetClientRect(meter,&rc);
+ PAINTSTRUCT ps={};HDC dc=BeginPaint(meter,&ps);RECT rc={};GetClientRect(meter,&rc);
  int w=rc.right,h=rc.bottom;
- HDC dc=CreateCompatibleDC(out);HBITMAP bmp=CreateCompatibleBitmap(out,w,h);
- auto old=SelectObject(dc,bmp);
- SetDCBrushColor(dc,RGB(58,58,58));FillRect(dc,&rc,(HBRUSH)GetStockObject(DC_BRUSH));
+ SetBkColor(dc,RGB(58,58,58));
  SetBkMode(dc,TRANSPARENT);SetTextColor(dc,RGB(246,246,246));
  HFONT font=CreateFontW(-MulDiv(12,GetDpiForWindow(meter),96),0,0,0,400,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI");
  auto prior=SelectObject(dc,font);
  wchar_t label[40]=L"Use display settings";
  if(level>=0)Text(label).append(L"Brightness: ").integer(level).character(L'%');
- DrawTextW(dc,label,-1,&rc,DT_CENTER|DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX);
- SelectObject(dc,prior);DeleteObject(font);BitBlt(out,0,0,w,h,dc,0,0,SRCCOPY);
- SelectObject(dc,old);DeleteObject(bmp);DeleteDC(dc);EndPaint(meter,&ps);
+ SetTextAlign(dc,TA_CENTER|TA_TOP);
+ TEXTMETRICW metrics={};GetTextMetricsW(dc,&metrics);
+ ExtTextOutW(dc,w/2,(h-metrics.tmHeight)/2,ETO_OPAQUE|ETO_CLIPPED,&rc,label,lstrlenW(label),nullptr);
+ SelectObject(dc,prior);DeleteObject(font);EndPaint(meter,&ps);
 }
-bool starts(){return Registry().read(run,name,RRF_RT_REG_SZ,nullptr,nullptr)==ERROR_SUCCESS;}
+bool starts(){
+ wchar_t saved[MAX_PATH+3]={},file[MAX_PATH]={};
+ DWORD bytes=sizeof(saved);
+ if(Registry().read(run,name,RRF_RT_REG_SZ,saved,&bytes)!=ERROR_SUCCESS)return false;
+ DWORD length=GetModuleFileNameW(nullptr,file,MAX_PATH);
+ if(!length||length>=MAX_PATH)return false;
+ if(saved[0]!=L'"')return lstrcmpiW(saved,file)==0;
+ if(saved[length+1]!=L'"'||saved[length+2])return false;
+ saved[length+1]=0;
+ return lstrcmpiW(saved+1,file)==0;
+}
 void toggle(){
  wchar_t file[MAX_PATH];
  const DWORD length=GetModuleFileNameW(nullptr,file,_countof(file));
@@ -416,9 +294,23 @@ void power(int item){
  }else if(item==52||item==53){
   bool restart=item==52;
   if(MessageBoxW(owner,restart?L"Restart this PC now? Save your work first.":L"Shut down this PC now? Save your work first.",name,MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION|MB_SETFOREGROUND)!=IDYES)return;
-  wchar_t file[MAX_PATH];GetSystemDirectoryW(file,MAX_PATH);lstrcatW(file,L"\\shutdown.exe");
+  wchar_t file[MAX_PATH]={};
+  UINT count=GetSystemDirectoryW(file,MAX_PATH);
+  if(!count||count+_countof(L"\\shutdown.exe")>MAX_PATH)return;
+  lstrcatW(file,L"\\shutdown.exe");
   ShellExecuteW(nullptr,L"open",file,restart?L"/r /t 0":L"/s /t 0",nullptr,SW_HIDE);
  }
+}
+void fillDisplays(HMENU displays){
+ while(GetMenuItemCount(displays)>0){
+  if(!DeleteMenu(displays,0,MF_BYPOSITION))return;
+ }
+ if(internalAvailable)AppendMenuW(displays,MF_STRING|(usingInternalPanel()?MF_CHECKED:0),24,L"Built-in screen");
+ for(size_t i=0;i<externalCount;i++){
+  AppendMenuW(displays,MF_STRING|(int(i)==selectedExternal?MF_CHECKED:0),firstExternal+i,externalDisplays[i].label);
+ }
+ if(discoveryPending)AppendMenuW(displays,MF_STRING|MF_GRAYED,0,L"Detecting displays\x2026");
+ else AppendMenuW(displays,MF_STRING,25,L"Detect displays again");
 }
 HMENU build(int page){
  HMENU m=CreatePopupMenu();
@@ -428,11 +320,7 @@ HMENU build(int page){
   add(22,L"Turn OFF BrightWheel");
   add(21,L"Display settings");
   HMENU displays=CreatePopupMenu();
-  if(internalAvailable)AppendMenuW(displays,MF_STRING|(selectedExternal<0?MF_CHECKED:0),24,L"Built-in screen");
-  for(size_t i=0;i<externalCount;i++){
-   AppendMenuW(displays,MF_STRING|(int(i)==selectedExternal?MF_CHECKED:0),firstExternal+i,externalDisplays[i].label);
-  }
-  AppendMenuW(displays,MF_STRING,25,L"Detect displays again");
+  fillDisplays(displays);
   AppendMenuW(m,MF_POPUP,reinterpret_cast<UINT_PTR>(displays),L"Brightness display");
   AppendMenuW(m,MF_SEPARATOR,0,nullptr);
   add(0,L"Screen brightness",MF_GRAYED);
@@ -450,7 +338,15 @@ HMENU build(int page){
 }
 // TrackPopupMenuEx runs a nested message loop. Watch its input only while open.
 HMENU trackedMenu=nullptr;
-RECT trayAnchor={};
+RECT trayAnchor={},trayBounds={};
+bool keyboardMenu=false;
+POINT keyboardPointer={};
+void displayListChanged(){
+ if(trackedMenu){
+  HMENU displays=GetSubMenu(trackedMenu,2);
+  if(displays)fillDisplays(displays);
+ }
+}
 ULONGLONG powerDeadline=0, outsideSince=0;
 int resumeWheel=0;
 bool overMenu(POINT p);
@@ -461,11 +357,12 @@ bool keepPowerMenu(WPARAM message,int delta){
 LRESULT CALLBACK trayWheel(int code,WPARAM msg,LPARAM data){
  if(code==HC_ACTION && trackedMenu && (msg==WM_MOUSEWHEEL || msg==WM_MOUSEHWHEEL)){
   const auto& mouse=*reinterpret_cast<const MSLLHOOKSTRUCT*>(data);
-  bool onIcon=PtInRect(&trayAnchor,mouse.pt) && !overMenu(mouse.pt);
-  if(onIcon || overMenu(mouse.pt)){
+  bool onMenu=overMenu(mouse.pt);
+  bool onIcon=PtInRect(&trayBounds,mouse.pt) && !onMenu;
+  if(onIcon || onMenu){
    int delta=static_cast<short>(HIWORD(mouse.mouseData));
    if(keepPowerMenu(msg,delta))return 1;
-   if(onIcon && msg==WM_MOUSEWHEEL)resumeWheel=delta;
+   if(onIcon && powerDeadline && msg==WM_MOUSEWHEEL)resumeWheel=delta;
    EndMenu();
    return 1;
   }
@@ -482,13 +379,17 @@ bool overMenu(POINT p){
 void CALLBACK checkMenu(HWND,UINT,UINT_PTR,DWORD){
  if(!trackedMenu)return;
  POINT p={};bool havePoint=GetCursorPos(&p)!=FALSE;
+ if(keyboardMenu){
+  if(!havePoint || (p.x==keyboardPointer.x && p.y==keyboardPointer.y))return;
+  keyboardMenu=false;
+ }
  bool onMenu=havePoint && overMenu(p);
- bool onIcon=havePoint && !onMenu && PtInRect(&trayAnchor,p);
+ bool onIcon=havePoint && !onMenu && PtInRect(&trayBounds,p);
  if(onIcon && !wasOnIcon){EndMenu();return;}
  wasOnIcon=onIcon;
  auto now=GetTickCount64();
  if(powerDeadline){
-  if(now<powerDeadline && havePoint && (onIcon||onMenu))return;
+  if(now<powerDeadline && havePoint && (PtInRect(&trayAnchor,p)||onMenu))return;
  }else{
   if(onMenu){outsideSince=0;return;}
   if(!outsideSince)outsideSince=now;
@@ -503,32 +404,40 @@ LRESULT CALLBACK filterMenuInput(int code,WPARAM wp,LPARAM lp){
   if(msg.message==WM_RBUTTONUP || msg.message==WM_MOUSEWHEEL || msg.message==WM_MOUSEHWHEEL){
    int delta=GET_WHEEL_DELTA_WPARAM(msg.wParam);
    if(keepPowerMenu(msg.message,delta))return 1;
-   if(powerDeadline && msg.message==WM_MOUSEWHEEL)resumeWheel=delta;
+   POINT p={};
+   if(powerDeadline && msg.message==WM_MOUSEWHEEL && GetCursorPos(&p) &&
+      PtInRect(&trayBounds,p) && !overMenu(p))resumeWheel=delta;
    EndMenu();return 1;
   }
-  if(msg.message==WM_KEYDOWN)outsideSince=0;
+  if(msg.message==WM_KEYDOWN && !powerDeadline){
+   outsideSince=0;
+   keyboardMenu=GetCursorPos(&keyboardPointer)!=FALSE;
+  }
  }
  return CallNextHookEx(nullptr,code,wp,lp);
 }
-void popup(int page){
+void popup(int page,bool keyboard=false){
  if(menuUp)return;
- menuUp=true;leave();RECT r;
- if(page==0 && !displaysKnown){discoverDisplays();update(readPanel());}
- if(!area(r)){POINT p;GetCursorPos(&p);r={p.x,p.y,p.x,p.y};}
+ RECT r={};
+ if(!area(r)){
+  POINT p={};if(!GetCursorPos(&p))return;
+  r={p.x,p.y,p.x+1,p.y+1};
+ }
+ menuUp=true;leave();
  SetForegroundWindow(owner);
  for(;;){
   HMENU m=build(page);
+  if(!m)break;
   trackedMenu=m;resumeWheel=0;outsideSince=0;
-  trayAnchor=r;InflateRect(&trayAnchor,5,5);
+  trayBounds=r;trayAnchor=r;InflateRect(&trayAnchor,5,5);
+  keyboardMenu=keyboard && GetCursorPos(&keyboardPointer);
   powerDeadline=page?GetTickCount64()+5000:0;
   HHOOK filter=SetWindowsHookExW(WH_MSGFILTER,filterMenuInput,nullptr,GetCurrentThreadId());
-  POINT initial={};wasOnIcon=GetCursorPos(&initial) && PtInRect(&trayAnchor,initial);
+  POINT initial={};wasOnIcon=GetCursorPos(&initial) && PtInRect(&trayBounds,initial);
   HHOOK wheel=SetWindowsHookExW(WH_MOUSE_LL,trayWheel,GetModuleHandleW(nullptr),0);
-  int item=0;
-  if(filter && SetTimer(owner,7,100,checkMenu)){
-   item=TrackPopupMenuEx(m,TPM_RETURNCMD|TPM_NONOTIFY|TPM_CENTERALIGN|TPM_BOTTOMALIGN,(r.left+r.right)/2,r.top-2,owner,nullptr);
-   KillTimer(owner,7);
-  }
+  auto timer=SetTimer(owner,7,100,checkMenu);
+  int item=TrackPopupMenuEx(m,TPM_RETURNCMD|TPM_CENTERALIGN|TPM_BOTTOMALIGN,(r.left+r.right)/2,r.top-2,owner,nullptr);
+  if(timer)KillTimer(owner,7);
   if(wheel)UnhookWindowsHookEx(wheel);
   trackedMenu=nullptr;
   if(filter)UnhookWindowsHookEx(filter);
@@ -543,22 +452,25 @@ void popup(int page){
   else if(item==20)toggle();
   else if(item==21)settings();
   else if(item==22)PostMessageW(owner,WM_CLOSE,0,0);
-  else if(item==25){discoverDisplays();update(readPanel());}
+  else if(item==25)discoverDisplays();
   else if(item==24 || (item>=int(firstExternal) && size_t(item-firstExternal)<externalCount)){
-   retireDisplayWrites();
-   selectedExternal=item==24?-1:int(item-firstExternal);
+   selectDisplay(item==24?-1:int(item-firstExternal));
    update(readPanel());
   }
   else if(item>=50 && item<=53)power(item);
+  if(!item && keyboardMenu && added)Shell_NotifyIconW(NIM_SETFOCUS,&ni);
   break;
  }
  PostMessageW(owner,WM_NULL,0,0);menuUp=false;idleLater();
  if(resumeWheel){
   int delta=resumeWheel;resumeWheel=0;
-  if(delta<0)lastDismissWheel=GetTickCount64();
   hover();
-  if(active && (delta>0||level>0))SendMessageW(pad,WM_MOUSEWHEEL,MAKEWPARAM(0,delta),0);
+  if(active)SendMessageW(pad,WM_MOUSEWHEEL,MAKEWPARAM(0,delta),0);
  }
+}
+void verifiedPowerMenu(){
+ POINT p={};
+ if(active && !menuUp && GetCursorPos(&p) && PtInRect(&box,p))popup(1);
 }
 bool sameGuid(const GUID& a,const GUID& b){
  if(a.Data1!=b.Data1||a.Data2!=b.Data2||a.Data3!=b.Data3)return false;
@@ -569,70 +481,80 @@ void releaseUnusedHeapPages(){
  HEAP_OPTIMIZE_RESOURCES_INFORMATION hints={HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION,0};
  HeapSetInformation(nullptr,HeapOptimizeResources,&hints,sizeof(hints));
 }
-void finishDisplayWrite(){
- MonitorWorker::Result result{};
- if(!displayWritePending||!monitorWorker.pollResult(result))return;
- displayWritePending=false;
- auto& display=externalDisplays[selectedExternal];
- if(result.applied){
-  display.lastValue=result.value;
-  update(brightnessPercent(display.minimum,result.value,display.maximum));
- }else{
-  int actual=readPanel();
-  update(actual);
-  if(actual<0)SetTimer(owner,3,350,nullptr);
- }
+void refreshPanel(){
+ panelDirty=false;
+ KillTimer(owner,8);
+ update(readPanel());
 }
 LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
  if(h==meter && msg==WM_PAINT){paint();return 0;}
  if(h==pad){
-  if(msg==WM_MOUSELEAVE && active){POINT pt;GetCursorPos(&pt);if(!PtInRect(&box,pt))leave();return 0;}
+  if(msg==WM_MOUSELEAVE && active){POINT pt={};if(!GetCursorPos(&pt)||!PtInRect(&box,pt))leave();return 0;}
   if(msg==WM_MOUSEACTIVATE)return MA_NOACTIVATE;
   if(msg==WM_RBUTTONUP){popup(0);return 0;}
   if(msg==WM_LBUTTONUP){settings();return 0;}
   if(msg==WM_MOUSEWHEEL && active){
-   POINT p;GetCursorPos(&p);
-   if(!testing&&!PtInRect(&box,p))return 0;
-   auto now=GetTickCount64();
-   if(lastDismissWheel){
-    if(GET_WHEEL_DELTA_WPARAM(wp)<0 && level==0 && now-lastDismissWheel<=430){
-     lastDismissWheel=now;return 0;
-    }
-    lastDismissWheel=0;
-   }
+   POINT p={};
+   if(!testing&&(!GetCursorPos(&p)||!PtInRect(&box,p)))return 0;
+   int delta=GET_WHEEL_DELTA_WPARAM(wp);
+   if(delta>0)cancelPowerCheck();
    finishDisplayWrite();
-   if(level<0||now-readTime>3000)update(readPanel());
+   if(!active)return 0;
+   auto now=GetTickCount64();
+   if(panelDirty || level<0 || now-readTime>3000)refreshPanel();
    if(level<0)return 0;
-   int b=scroll.apply(GET_WHEEL_DELTA_WPARAM(wp),now,level);
+   if(displayReadPending){
+    int change=scroll.ticks(delta,now)*step;
+    if(change)deferDisplayStep(change,now);
+    return 0;
+   }
+   if(delta<0 && !level && needsLastStep()){
+    scroll={};
+    update(writePanelValue(0));
+    return 0;
+   }
+   int b=scroll.apply(delta,now,level);
    if(b==101){if(powerMenuReady())popup(1);return 0;}
    if(b!=level){
     int applied=writePanelValue(b);
     update(applied);
-    if(applied<0)SetTimer(owner,3,350,nullptr);
+    if(applied<0)requestRecovery();
    }
    return 0;
   }
  }
  if(h==owner){
+  if(msg==WM_INITMENUPOPUP && trackedMenu && HMENU(wp)==GetSubMenu(trackedMenu,2)){
+   if(!displaysKnown && !discoveryPending)discoverDisplays();
+   fillDisplays(HMENU(wp));
+   return 0;
+  }
   if(msg==MonitorWorker::completion){finishDisplayWrite();return 0;}
   if(msg==trayMsg){
    lp=LOWORD(lp);
    if(lp==WM_MOUSEMOVE||lp==NIN_POPUPOPEN)hover();
    if(lp==WM_LBUTTONUP)settings();
-   if(lp==WM_RBUTTONUP||lp==WM_CONTEXTMENU||lp==NIN_KEYSELECT)popup(0);
+   if(lp==WM_RBUTTONUP||lp==WM_CONTEXTMENU||lp==NIN_KEYSELECT||lp==NIN_SELECT){
+    popup(0,lp==NIN_KEYSELECT || lp==NIN_SELECT || (lp==WM_CONTEXTMENU && DWORD(wp)==0xffffffff));
+   }
    return 0;
   }
   if(msg==taskbar && taskbar){leave();addTray();return 0;}
   if(msg==WM_TIMER){
    if(wp==2)addTray();
    if(wp==1&&active){
-    POINT p;GetCursorPos(&p);RECT r;
-    if(!PtInRect(&box,p)||!area(r)||!EqualRect(&box,&r)||WindowFromPoint(p)!=pad)leave();
-
+    POINT p={};RECT r;
+    if(!GetCursorPos(&p)||!PtInRect(&box,p)||!area(r)||!EqualRect(&box,&r)||WindowFromPoint(p)!=pad)leave();
+    else if(firstHoverCheck){
+     firstHoverCheck=false;
+     SetTimer(owner,1,1200,nullptr);
+    }
    }
    if(wp==3 && !menuUp){
-    KillTimer(owner,3);leave();discoverDisplays();schedule();update(readPanel());idleLater();
+    KillTimer(owner,3);leave();topologyChanged();schedule();refreshPanel();
    }
+   if(wp==8 && panelDirty)refreshPanel();
+   if(wp==9 && !menuUp)retryDisplays();
    if(wp==5)schedule();
    if(wp==6){
     KillTimer(owner,6);
@@ -648,7 +570,14 @@ LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
     auto note=(POWERBROADCAST_SETTING*)lp;
     if(sameGuid(note->PowerSetting,currentBrightness) && note->DataLength>=1){
      int value=note->Data[0];
-     if(internalAvailable && selectedExternal<0 && (!active || GetTickCount64()-scroll.last>500))update(value);
+     if(usingInternalPanel()){
+      if(!active || GetTickCount64()-scroll.last>500)update(value);
+      else if(value!=level){
+       // A hardware key can race with notifications from our last wheel write.
+       panelDirty=true;
+       SetTimer(owner,8,500,nullptr);
+      }
+     }
     }
    }
    if(wp==PBT_APMRESUMEAUTOMATIC){SetTimer(owner,3,500,nullptr);}
@@ -656,21 +585,28 @@ LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
   }
   if(msg==WM_TIMECHANGE){schedule();return 0;}
   if(msg==WM_DISPLAYCHANGE){leave();SetTimer(owner,3,900,nullptr);}
-  if(msg==WM_CLOSE||msg==WM_ENDSESSION){if(msg==WM_CLOSE||wp){endColor();PostQuitMessage(0);}return 0;}
+  if(msg==WM_CLOSE||msg==WM_ENDSESSION){
+   if(msg==WM_CLOSE||wp){
+    if(trackedMenu)EndMenu();
+    endColor();PostQuitMessage(0);
+   }
+   return 0;
+  }
  }
  return DefWindowProcW(h,msg,wp,lp);
 }
 
 int runApp(HINSTANCE instance,const wchar_t* cmd){
+ initializeDefaults();
  if(sameText(cmd,L"--displays")){
-  discoverDisplays();
+  discoverDisplays(true);
   printLine(internalAvailable?L"Built-in brightness: available":L"Built-in brightness: unavailable");
   wchar_t line[160];Text(line).append(L"Physical displays exposing DDC/CI brightness: ").number(externalCount);printLine(line);
   for(size_t i=0;i<externalCount;i++){
    const auto& display=externalDisplays[i];
    Text(line).append(L"Display ").number(i+1).append(L": range ").number(display.minimum).append(L"..").number(display.maximum).append(L", current ").number(display.lastValue);printLine(line);
   }
-  releaseDisplays();unloadMonitorApi();return 0;
+  releaseDisplays();return 0;
  }
  testing=sameText(cmd,L"--test");
  // Reclaim loader scratch space before creating the windows and tray icon.
@@ -682,6 +618,7 @@ int runApp(HINSTANCE instance,const wchar_t* cmd){
  }
  SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
  HANDLE singleton=CreateMutexW(nullptr,FALSE,testing?L"Local\\BWTestWindow":L"Local\\BrightWheelDesktop");
+ if(!singleton)return 1;
  if(GetLastError()==ERROR_ALREADY_EXISTS)return 0;
  WNDCLASSW wc={};wc.hInstance=instance;wc.lpfnWndProc=proc;wc.lpszClassName=L"BrightWheelNative";
  wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);RegisterClassW(&wc);
@@ -690,7 +627,7 @@ int runApp(HINSTANCE instance,const wchar_t* cmd){
  pad=make(WS_EX_NOACTIVATE|WS_EX_LAYERED,L"Brightness Input");
  meter=make(WS_EX_NOACTIVATE,L"Brightness Level");
  if(!owner||!pad||!meter)return 2;
- SetLayeredWindowAttributes(pad,0,2,LWA_ALPHA);
+ if(!SetLayeredWindowAttributes(pad,0,2,LWA_ALPHA))return 2;
  for(int i=0;i<4;i++)icons[i]=sun(i);
  DWORD n=sizeof(step),pref=5;
  if(!Registry().read(L"Software\\BrightWheel",L"Step",RRF_RT_REG_DWORD,&pref,&n)&&(pref==1||pref==2||pref==5||pref==10))step=pref;
@@ -703,9 +640,18 @@ int runApp(HINSTANCE instance,const wchar_t* cmd){
   int orig=level;step=5;
   if(orig<0)return 4;
   active=true;int direction=orig>94?-1:1;
+  const DWORD originalRaw=displayRaw(orig);
+  int expected=representableTarget(orig+direction*5,orig);
+  if(expected==orig){
+   direction=-direction;
+   expected=representableTarget(clamp(orig+direction*5,0,100),orig);
+  }
   SendMessageW(pad,WM_MOUSEWHEEL,MAKEWPARAM(0,120*direction),0);Sleep(300);int after=readPanel();
+  int reverse=after<0?-1:representableTarget(clamp(after-direction*5,0,100),after);
   for(int i=0;i<4;i++)SendMessageW(pad,WM_MOUSEWHEEL,MAKEWPARAM(MK_CONTROL,-30*direction),0);
-  Sleep(300);int restored=readPanel();if(restored!=orig)writePanel(orig);
+  Sleep(300);int reversed=readPanel();
+  if(!restoreDiagnosticLevel(originalRaw,orig))return 5;
+  int restored=level;
   Scroll s;bool ok=s.apply(-120,100,5)==0;
   ok&=s.apply(-60,200,0)==0;
   ok&=s.apply(-60,500,0)==0;
@@ -726,12 +672,12 @@ int runApp(HINSTANCE instance,const wchar_t* cmd){
   for(int i=0;i<4;i++){
 
    SendMessageW(pad,WM_MOUSEWHEEL,MAKEWPARAM(0,120*direction),0);
-   ok&=level==orig+direction*5;
+   ok&=level==expected;
    SendMessageW(pad,WM_MOUSEWHEEL,MAKEWPARAM(0,-120*direction),0);
-   ok&=level==orig;
+   ok&=restoreDiagnosticLevel(originalRaw,orig);
   }
   Sleep(250);
-  if(readPanel()!=orig){writePanel(orig);ok=false;}
+  ok&=restoreDiagnosticLevel(originalRaw,orig);
   ok&=strength(269)==1000&&strength(270)==1000&&strength(330)==500&&strength(360)==250&&strength(389)==8&&strength(390)==0&&strength(420)==-1000&&strength(540)==0&&strength(1050)==0&&strength(1095)==500&&strength(1140)==1000;
   for(int i=0;i<1440;i++)ok&=(strength(i)-strength((i+1)%1440)>=-34 && strength(i)-strength((i+1)%1440)<=34);
   flux=true;
@@ -742,10 +688,11 @@ int runApp(HINSTANCE instance,const wchar_t* cmd){
   ok&=(GetMenuState(menu,23,MF_BYCOMMAND)&MF_CHECKED)!=0;
   DestroyMenu(menu);
   bool warm=setColor(1000),cool=setColor(-1000),normal=setColor(0);
-  MAGCOLOREFFECT check={};normal=normal&&colorApi.read(&check)&&equalColor(check,neutral());
+  MAGCOLOREFFECT check={};normal=normal&&colorApi.read&&colorApi.read(&check)&&equalColor(check,neutral());
   wchar_t line[128];Text(line).append(L"warm ").number(warm).append(L" cool ").number(cool).append(L" normal ").number(normal);printLine(line);
   endColor();ok&=warm&&cool&&normal;
-  if(!ok||after!=orig+direction*5||restored!=orig)code=5;
+  ok&=after>=0 && after==expected && reversed>=0 && reversed==reverse && restored==orig;
+  if(!ok)code=5;
   Text(line).append(L"Panel ").integer(orig).append(L" -> ").integer(after).append(L" -> ").integer(restored).append(ok?L"; gesture timing, icons and power menu OK":L"; self-test failed");printLine(line);
  }else{
   auto notify=RegisterPowerSettingNotification(owner,&currentBrightness,DEVICE_NOTIFY_WINDOW_HANDLE);
@@ -758,7 +705,7 @@ int runApp(HINSTANCE instance,const wchar_t* cmd){
   if(notify)UnregisterPowerSettingNotification(notify);
   Shell_NotifyIconW(NIM_DELETE,&ni);
  }
- releaseDisplays();unloadMonitorApi();
+ releaseDisplays();
  DestroyWindow(pad);DestroyWindow(meter);DestroyWindow(owner);
  for(auto ic:icons)DestroyIcon(ic);
  CloseHandle(singleton);return code;
@@ -790,5 +737,6 @@ extern "C" void entry(){
  const wchar_t* option=(args && argc==2)?args[1]:L"";
  int rc=runApp(GetModuleHandleW(nullptr),option);
  if(args)LocalFree(args);
+ if(monitorWorker.deferExit(rc))ExitThread(rc);
  ExitProcess(rc);
 }
