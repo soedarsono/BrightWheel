@@ -13,11 +13,11 @@ struct Case {const char* name;int page;Action action;unsigned minMs,maxMs;};
 static const Case cases[]={
  {"Sleep hover back to icon",1,iconHover,500,1400},
  {"Settings hover back to icon",0,iconHover,500,1400},
- {"Sleep wheel over icon",1,iconWheel,200,1400},
+ {"Sleep wheel over icon",1,iconWheel,500,1400},
  {"Settings wheel over icon",0,iconWheel,200,1400},
  {"Sleep timeout",1,wait,4900,6500},
  {"More pointer departure",2,moveAway,200,1400},
- {"Sleep scroll",1,wheel,200,1400},
+ {"Sleep scroll",1,wheel,500,1400},
  {"Sleep right-click",1,rightClick,200,1400},
  {"Settings scroll",0,wheel,200,1400},
  {"Settings sideways scroll",0,horizontalWheel,200,1400},
@@ -46,6 +46,9 @@ static void CALLBACK inject(HWND h,UINT,UINT_PTR timer,DWORD){
  case iconWheel:{
 
   INPUT event={};event.type=INPUT_MOUSE;event.mi.dwFlags=MOUSEEVENTF_WHEEL;event.mi.mouseData=WHEEL_DELTA;
+  if(powerDeadline && GetTickCount64()-opened<500){
+   event.mi.mouseData=DWORD(-WHEEL_DELTA);SendInput(1,&event,sizeof(event));return;
+  }
   SendInput(1,&event,sizeof(event));break;
  }
  case returnToMenu:{
@@ -61,6 +64,10 @@ static void CALLBACK inject(HWND h,UINT,UINT_PTR timer,DWORD){
  }
  case moveAway:pointer={-20000,-20000};break;
  case wheel:case horizontalWheel:
+  if(powerDeadline && GetTickCount64()-opened<500){
+   PostMessageW(menu,WM_MOUSEWHEEL,MAKEWPARAM(0,-120),0);
+   PostMessageW(menu,WM_MOUSEHWHEEL,MAKEWPARAM(0,120),0);return;
+  }
   PostMessageW(menu,action==wheel?WM_MOUSEWHEEL:WM_MOUSEHWHEEL,MAKEWPARAM(0,120),0);break;
  case rightClick:
   PostMessageW(menu,WM_RBUTTONDOWN,MK_RBUTTON,0);PostMessageW(menu,WM_RBUTTONUP,0,0);break;

@@ -276,6 +276,12 @@ unsafe fn over_menu_at(p: POINT) -> bool {
         && GetClassNameW(h, class.as_mut_ptr(), 16) == 6
         && class[..6].iter().copied().eq("#32768".encode_utf16())
 }
+fn keep_power_menu(message: u32, delta: i32) -> bool {
+    TRACKED_MENU
+        .get()
+        .is_some_and(|(_, deadline)| deadline != 0)
+        && (message == WM_MOUSEHWHEEL || (message == WM_MOUSEWHEEL && delta <= 0))
+}
 unsafe extern "system" fn tray_wheel(code: i32, msg: usize, data: isize) -> isize {
     if code == HC_ACTION as i32 && matches!(msg as u32, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) {
         if let Some((anchor, _)) = TRACKED_MENU.get() {
@@ -283,8 +289,12 @@ unsafe extern "system" fn tray_wheel(code: i32, msg: usize, data: isize) -> isiz
             let on_menu = over_menu_at(mouse.pt);
             let on_icon = !on_menu && PtInRect(&anchor, mouse.pt) != 0;
             if on_icon || on_menu {
+                let delta = (mouse.mouseData >> 16) as i16 as i32;
+                if keep_power_menu(msg as u32, delta) {
+                    return 1;
+                }
                 if on_icon && msg as u32 == WM_MOUSEWHEEL {
-                    RESUME_WHEEL.set((mouse.mouseData >> 16) as i16 as i32);
+                    RESUME_WHEEL.set(delta);
                 }
                 EndMenu();
                 return 1;
@@ -330,12 +340,16 @@ unsafe extern "system" fn filter_menu_input(code: i32, wp: usize, lp: isize) -> 
             WM_KEYDOWN => OUTSIDE_SINCE.set(0),
             WM_RBUTTONDOWN => return 1,
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_RBUTTONUP => {
+                let delta = (msg.wParam >> 16) as i16 as i32;
+                if keep_power_menu(msg.message, delta) {
+                    return 1;
+                }
                 if msg.message == WM_MOUSEWHEEL
                     && TRACKED_MENU
                         .get()
                         .is_some_and(|(_, deadline)| deadline != 0)
                 {
-                    RESUME_WHEEL.set((msg.wParam >> 16) as i16 as i32);
+                    RESUME_WHEEL.set(delta);
                 }
                 EndMenu();
                 return 1;

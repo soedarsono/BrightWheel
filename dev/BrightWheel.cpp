@@ -455,12 +455,17 @@ ULONGLONG powerDeadline=0, outsideSince=0;
 int resumeWheel=0;
 bool overMenu(POINT p);
 bool wasOnIcon=false;
+bool keepPowerMenu(WPARAM message,int delta){
+ return powerDeadline && (message==WM_MOUSEHWHEEL || (message==WM_MOUSEWHEEL && delta<=0));
+}
 LRESULT CALLBACK trayWheel(int code,WPARAM msg,LPARAM data){
  if(code==HC_ACTION && trackedMenu && (msg==WM_MOUSEWHEEL || msg==WM_MOUSEHWHEEL)){
   const auto& mouse=*reinterpret_cast<const MSLLHOOKSTRUCT*>(data);
   bool onIcon=PtInRect(&trayAnchor,mouse.pt) && !overMenu(mouse.pt);
   if(onIcon || overMenu(mouse.pt)){
-   if(onIcon && msg==WM_MOUSEWHEEL)resumeWheel=static_cast<short>(HIWORD(mouse.mouseData));
+   int delta=static_cast<short>(HIWORD(mouse.mouseData));
+   if(keepPowerMenu(msg,delta))return 1;
+   if(onIcon && msg==WM_MOUSEWHEEL)resumeWheel=delta;
    EndMenu();
    return 1;
   }
@@ -496,7 +501,9 @@ LRESULT CALLBACK filterMenuInput(int code,WPARAM wp,LPARAM lp){
   auto& msg=*reinterpret_cast<MSG*>(lp);
   if(msg.message==WM_RBUTTONDOWN)return 1;
   if(msg.message==WM_RBUTTONUP || msg.message==WM_MOUSEWHEEL || msg.message==WM_MOUSEHWHEEL){
-   if(powerDeadline && msg.message==WM_MOUSEWHEEL)resumeWheel=GET_WHEEL_DELTA_WPARAM(msg.wParam);
+   int delta=GET_WHEEL_DELTA_WPARAM(msg.wParam);
+   if(keepPowerMenu(msg.message,delta))return 1;
+   if(powerDeadline && msg.message==WM_MOUSEWHEEL)resumeWheel=delta;
    EndMenu();return 1;
   }
   if(msg.message==WM_KEYDOWN)outsideSince=0;
