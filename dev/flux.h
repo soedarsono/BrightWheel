@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 // Color session, ownership, local-time transitions and saved preference.
-bool flux = false, paused = false, initialized = false, ours = false;
-MAGCOLOREFFECT applied = {};
+bool flux = false, paused = false, initialized = false, closePending = false;
+// Nonzero strengths identify our last verified tint and any successful write
+// still awaiting readback. Reconstruct the exact matrix with tint() on demand.
+int confirmedTint = 0, pendingTint = 0;
 MAGCOLOREFFECT neutral() {
     MAGCOLOREFFECT a = {};
     for (int i = 0; i < 5; i++)
@@ -46,17 +48,35 @@ MAGCOLOREFFECT tint(int k) {
     return a;
 }
 struct ColorApi {
-    HMODULE module;
+    HMODULE module; // Owned Magnification.dll reference, null for borrowed User32.
     decltype(&MagInitialize) start;
     decltype(&MagUninitialize) stop;
     decltype(&MagGetFullscreenColorEffect) read;
     decltype(&MagSetFullscreenColorEffect) write;
 };
 ColorApi colorApi = {};
-#ifdef BW_LOCAL_COLOR
+#ifndef BW_STANDARD_COLOR
 #include "desktop-color.h"
+bool user32Disabled = false;
 #endif
 
+// Session lifetime and tint ownership are independent. Never open a second
+// backend while the previous one still has unfinished cleanup.
+bool releaseColorApi() {
+    if (initialized && !colorApi.stop()) {
+#ifndef BW_STANDARD_COLOR
+        if (!colorApi.module)
+            user32Disabled = true;
+#endif
+        closePending = true;
+        return false;
+    }
+    initialized = closePending = false;
+    if (colorApi.module)
+        FreeLibrary(colorApi.module);
+    colorApi = {};
+    return true;
+}
 bool startColor() {
     if (initialized)
         return true;
@@ -64,10 +84,15 @@ bool startColor() {
         initialized = colorApi.start() != FALSE;
         return initialized;
     }
-#ifdef BW_LOCAL_COLOR
-    if (LocalColor::open(colorApi)) {
-        initialized = true;
-        return true;
+#ifndef BW_STANDARD_COLOR
+    if (!user32Disabled) {
+        auto state = User32Color::open(colorApi);
+        initialized = state != User32Color::Open::Unavailable;
+        if (state == User32Color::Open::Ready)
+            return true;
+        user32Disabled = true;
+        if (initialized && !releaseColorApi())
+            return false;
     }
 #endif
     ColorApi api = {};
@@ -86,45 +111,62 @@ bool startColor() {
     initialized = api.start() != FALSE;
     return initialized;
 }
+enum class ColorResult { Applied, Occupied, Failed };
+
+// Reconcile a read against both possible outcomes of an interrupted write.
+// A matching target alone is insufficient. We must have written it first.
+bool recognizeTint(const MAGCOLOREFFECT& current) {
+    if (equalColor(current, neutral()))
+        confirmedTint = 0;
+    else if (pendingTint && equalColor(current, tint(pendingTint)))
+        confirmedTint = pendingTint;
+    else if (!confirmedTint || !equalColor(current, tint(confirmedTint))) {
+        confirmedTint = pendingTint = 0;
+        return false;
+    }
+    pendingTint = 0;
+    return true;
+}
+ColorResult applyTint(int k) {
+    MAGCOLOREFFECT current = {};
+    if (!colorApi.read(&current))
+        return ColorResult::Failed;
+    if (!recognizeTint(current))
+        return ColorResult::Occupied;
+    if (confirmedTint == k)
+        return ColorResult::Applied;
+    auto wanted = tint(k);
+    if (!colorApi.write(&wanted))
+        return ColorResult::Failed;
+    pendingTint = k;
+    if (!colorApi.read(&current))
+        return ColorResult::Failed;
+    if (!recognizeTint(current))
+        return ColorResult::Occupied;
+    return confirmedTint == k ? ColorResult::Applied : ColorResult::Failed;
+}
 bool setColor(int k) {
-    if (!initialized && !k)
+    if (closePending && !releaseColorApi())
+        return false;
+    if (!k && !confirmedTint && !pendingTint)
         return true;
     if (!startColor())
         return false;
-    MAGCOLOREFFECT current = {}, id = neutral();
-    if (!colorApi.read(&current))
-        return false;
-    if (!ours || !equalColor(current, applied)) {
-        ours = false;
-        if (!equalColor(current, id))
-            return !k; // another app owns this filter
-    }
-    auto wanted = tint(k);
-    if (!equalColor(current, wanted)) {
-        if (!colorApi.write(&wanted))
+    auto result = applyTint(k);
+#ifndef BW_STANDARD_COLOR
+    if (result == ColorResult::Failed && !colorApi.module) {
+        // One handoff per process. Read again through Magnification before
+        // deciding whether any retry is safe, including when disabling Flux.
+        user32Disabled = true;
+        if (!releaseColorApi() || !startColor())
             return false;
-        applied = wanted;
-        ours = k != 0;
-        if (!colorApi.read(&current) || !equalColor(current, wanted))
-            return false;
+        result = applyTint(k);
     }
-    if (!k)
-        ours = false;
-    return true;
-}
-void releaseColorApi() {
-    if (initialized) {
-        if (!colorApi.stop())
-            return;
-        initialized = false;
-    }
-    if (colorApi.module)
-        FreeLibrary(colorApi.module);
-    colorApi = {};
-    ours = false;
+#endif
+    return result == ColorResult::Applied || (!k && result == ColorResult::Occupied);
 }
 void endColor() {
-    if (ours)
+    if (confirmedTint || pendingTint)
         setColor(0);
     releaseColorApi();
 }
@@ -146,8 +188,8 @@ bool applyScheduledColor(int k, bool retain = false) {
     // Keep it until neutral, including while restoration still needs a retry.
     if (!setColor(k))
         return false;
-    if (!k && !(retain && initialized))
-        releaseColorApi();
+    if (!k && !retain)
+        return releaseColorApi();
     return true;
 }
 constexpr UINT fluxTimer = 5;

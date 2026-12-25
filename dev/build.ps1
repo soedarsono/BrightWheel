@@ -3,9 +3,11 @@ param(
     [string]$OutputFile = "$PSScriptRoot\BrightWheel.exe",
     [switch]$SegmentHeap,
     [switch]$SingleCore,
-    [switch]$LocalColor
+    [switch]$LocalColor, # Retained for existing build commands.
+    [switch]$StandardColor
 )
 $ErrorActionPreference = 'Stop'
+if ($LocalColor -and $StandardColor) { throw 'Choose only one color mode.' }
 $resource = Join-Path ([IO.Path]::GetTempPath()) ("BrightWheel-{0}.o" -f [guid]::NewGuid())
 try {
     $resources = @()
@@ -16,7 +18,7 @@ try {
     $flags = @('-std=c++17', '-Oz', '-flto', '-s', '-nostdlib', '-municode', '-mwindows',
         '-fno-exceptions', '-fno-rtti', '-Wall', '-Wextra',
         '-Wl,--entry,entry,--no-insert-timestamp,--gc-sections,--dynamicbase,--nxcompat,--high-entropy-va')
-    if ($LocalColor) { $flags += '-DBW_LOCAL_COLOR' }
+    if ($StandardColor) { $flags += '-DBW_STANDARD_COLOR' }
     & g++ @flags "$PSScriptRoot\BrightWheel.cpp" $resource -lkernel32 -luser32 -lgdi32 -o $OutputFile
     if ($LASTEXITCODE) { throw 'Could not build BrightWheel.' }
 

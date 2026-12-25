@@ -30,14 +30,11 @@ Exit codes — `0` passed, `4` brightness unavailable, `5` check failed.
 
 Run `.\tests\run.ps1` to exercise the tray, panel, monitor worker, memory allocation, Flux schedule and both menu implementations. The tests simulate hardware writes and disable power actions.
 
-### Optional local build
+### Adaptive Flux
 
-The standard build uses the documented Windows Magnification API. The `-LocalColor` experiment calls undocumented User32 color functions only on the tested x64 User32 version 10.0.26100.10248. A version mismatch, missing exports or failed initialization selects the standard API. A Windows update can change the memory cost. Keep this experiment local.
+BrightWheel tries the lightweight [User32 interface](desktop-color.h) only on x64 User32 version 10.0.26100.10248. The interface is undocumented. Other versions use Windows Magnification. To use Magnification everywhere, add `-StandardColor` to the build and test commands.
 
-~~~powershell
-.\build.ps1 -SingleCore -LocalColor -OutputFile .\BrightWheel-local.exe
-.\tests\run.ps1 -LocalColor
-~~~
+[Flux](flux.h) verifies each change. On a reported error, it finishes cleanup, checks the tint again and uses Magnification for the rest of the run. A competing filter pauses Flux. [Recovery tests](tests/flux-test.cpp) simulate failures without changing the desktop.
 
 The packaged build uses `-SingleCore` to restrict the process to one logical processor. Omit it for unrestricted scheduling. `-SegmentHeap` selects the previous heap allocator.
 

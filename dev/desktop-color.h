@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-// Experimental, x64 Windows only. The public Magnification API is the default.
-// Only this build of User32 has been tested. No library reference is acquired.
-namespace LocalColor {
+// Use the undocumented interface only on a tested x64 version of User32.
+// Borrow the loaded module. All other builds use the Magnification API.
+namespace User32Color {
 using Session = BOOL(WINAPI*)(UINT, void*);
 using Lens = BOOL(WINAPI*)(HWND, UINT, UINT, void*);
 static Session session;
 static Lens lens;
 static bool ready;
 static bool supported(HMODULE module) {
-#ifdef _WIN64
+#if defined(__x86_64__) || defined(_M_X64)
     auto resource = FindResourceW(module, MAKEINTRESOURCEW(1), RT_VERSION);
     if (!resource || SizeofResource(module, resource) < 40 + sizeof(VS_FIXEDFILEINFO))
         return false;
@@ -38,23 +38,20 @@ static BOOL WINAPI close() {
     }
     return session(1, nullptr);
 }
-static bool open(ColorApi& api) {
+// A session may need to be closed even if attaching the lens fails.
+enum class Open { Unavailable, Partial, Ready };
+static Open open(ColorApi& api) {
     auto ui = GetModuleHandleW(L"user32.dll");
     if (!ui || !supported(ui))
-        return false;
+        return Open::Unavailable;
     session = systemProc<Session>(ui, "ControlMagnification");
     lens = systemProc<Lens>(ui, "SetMagnificationLensCtxInformation");
     auto read = systemProc<decltype(api.read)>(ui, "GetMagnificationDesktopColorEffect");
     auto write = systemProc<decltype(api.write)>(ui, "SetMagnificationDesktopColorEffect");
     if (!session || !lens || !read || !write || !session(0, nullptr))
-        return false;
-    ready = lens(HWND_MESSAGE, 0, 0, nullptr) != FALSE;
-    MAGCOLOREFFECT current = {};
-    if (!ready || !read(&current)) {
-        close();
-        return false;
-    }
+        return Open::Unavailable;
     api = {nullptr, nullptr, close, read, write};
-    return true;
+    ready = lens(HWND_MESSAGE, 0, 0, nullptr) != FALSE;
+    return ready ? Open::Ready : Open::Partial;
 }
-} // namespace LocalColor
+} // namespace User32Color

@@ -50,7 +50,7 @@ A [short-lived worker](monitor-worker.h) serializes slow DDC/CI calls. A single 
 
 [Flux](flux.h) reads the clock once per schedule update. It skips identical minutes, checking at least every half hour while enabled. It compares the current color matrix with its last successful write before changing or restoring it. If another program owns the tint, Flux pauses and retries once per minute. Reusing the paused session avoids repeated initialization. Returning to neutral releases the session, except for the single neutral minute at 06:30 between warm and cool.
 
-The release uses the Windows Magnification API. The optional [local color experiment](desktop-color.h) uses undocumented User32 functions on one tested x64 version. Other versions fall back to Magnification. A Windows update can therefore change the memory profile.
+[Adaptive Flux](README.md#adaptive-flux) stores the last confirmed tint and the pending request as two integer strengths. After a failed readback, the fallback reconstructs both matrices and checks the current desktop before writing. This avoids repeating a successful write or replacing an unrelated filter. A Windows update can change which API runs.
 
 After initialization BrightWheel requests a total working-set maximum of 876 KiB. It requests 224 KiB after 1.5 seconds of startup inactivity or 4.5 seconds after interaction. The timer defers trimming until the handler unwinds and the worker is quiet. New activity restores the active budget. Windows can reject these requests. Launch can exceed both figures, and reusing evicted pages can cause page faults. A soft fault can be satisfied from memory. [Working-set limits](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-setprocessworkingsetsizeex)
 
@@ -58,20 +58,19 @@ The package sets the single-processor image flag. Windows chooses the logical pr
 
 ## Measurements on one Windows 11 x64 laptop
 
-The packaged executable and the local color build each ran for 31.5 seconds with Flux enabled during its neutral daytime interval. The gesture runs used instrumented copies with a real Explorer icon, real LCD queries, simulated brightness writes and disabled power actions. Two simulated clock times exercised the cool and warm filters. The observer verified each color matrix independently.
+The installed build ran with Flux enabled during the neutral daytime interval. For morning and evening, instrumented builds used a simulated clock, a real Explorer icon, real LCD queries, simulated brightness writes and disabled power actions. The observer verified each color matrix independently.
 
 | Build and local time | Peak private commit | Highest sampled private RAM during interaction | Private RAM after idle | 95th percentile input to paint |
 | --- | ---: | ---: | ---: | ---: |
-| Release, 07:55 | 1,548 KiB | 268 KiB | 56 KiB | 4.44 ms |
-| Release, 20:00 | 1,540 KiB | 260 KiB | 56 KiB | 4.77 ms |
-| Local color, 07:55 | 1,400 KiB | 248 KiB | 60 KiB | 4.27 ms |
-| Local color, 20:00 | 1,408 KiB | 260 KiB | 56 KiB | 4.13 ms |
-| Release, daytime idle | 1,400 KiB | — | 84 KiB | — |
-| Local color, daytime idle | 1,392 KiB | — | 92 KiB | — |
+| Adaptive, 07:55 | 1,400 KiB | 268 KiB | 56 KiB | 4.32 ms |
+| Adaptive, 20:00 | 1,408 KiB | 240 KiB | 56 KiB | 3.04 ms |
+| Magnification only, 07:55 | 1,544 KiB | 260 KiB | 56 KiB | 3.84 ms |
+| Magnification only, 20:00 | 1,548 KiB | 252 KiB | 56 KiB | 2.69 ms |
+| Installed, daytime idle | 1,392 KiB | — | 92 KiB | — |
 
-Each interaction run started a fresh process and checked 120 steps across three bursts, including fractional input, settings and Sleep dismissal. Timing ends when the app finishes painting. The panel's physical response takes additional time. Separate hardware checks changed the built-in display from 22% to 27% and back. No external DDC/CI display was attached.
+Each row represents one fresh launch. Each interaction run checked 120 steps across three bursts, including fractional input, settings and Sleep dismissal. Timing ends when the app finishes painting. The panel's physical response takes additional time. Separate hardware checks changed the built-in display from 72% to 77% and back. No external DDC/CI display was attached.
 
-The front page rounds the highest observed release commit and the daytime release idle sample to decimal MB. Total working set reached 6,128 KiB during a release run, including shared pages and startup. The largest total working-set sample during interaction was 880 KiB. Driver versions, loaded modules, attached displays and usage can all change the results.
+The front page rounds the Magnification peak and daytime idle sample to decimal MB. Total working set reached 6,132 KiB including shared pages and startup. The largest total working-set sample during interaction was 880 KiB. Driver versions, loaded modules, attached displays and usage can all change the results.
 
 ## Check your own build
 

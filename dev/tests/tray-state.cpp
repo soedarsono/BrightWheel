@@ -140,7 +140,7 @@ int main() {
         return 5;
     screen = tint(500);
     for (int i = 0; i < 100; ++i) {
-        if (applyScheduledColor(1000) || writes || ours)
+        if (applyScheduledColor(1000) || writes || confirmedTint)
             return 6;
         if (!colorApi.module || !initialized)
             return 7;
@@ -148,27 +148,29 @@ int main() {
     if (startsCount != 1 || stopsCount != 0)
         return 8;
     screen = neutral();
-    if (!setColor(1000) || !ours || writes != 1)
+    if (!setColor(1000) || !confirmedTint || writes != 1)
         return 9;
     rejectWrite = true;
     flux = false;
     schedule();
-    if (!initialized || !ours || !equalColor(screen, tint(1000)))
+    if (!initialized || !confirmedTint || !equalColor(screen, tint(1000)))
         return 10;
     rejectWrite = false;
     schedule();
-    if (initialized || ours || colorApi.module || !equalColor(screen, neutral()) || stopsCount != 1)
+    if (initialized || confirmedTint || colorApi.module || !equalColor(screen, neutral()) ||
+        stopsCount != 1)
         return 11;
     // At dawn, go neutral for a minute without a redundant API restart.
     // Both sides of that minute must still respect another app's filter.
     colorApi = {LoadLibraryW(L"kernel32.dll"), start, stop, readFilter, writeFilter};
     if (!colorApi.module || !applyScheduledColor(strength(389)))
         return 21;
-    if (!applyScheduledColor(0, keepSession(true, 390)) || !equalColor(screen, neutral()) || ours)
+    if (!applyScheduledColor(0, keepSession(true, 390)) || !equalColor(screen, neutral()) ||
+        confirmedTint)
         return 22;
     if (!initialized || !colorApi.module || startsCount != 2 || stopsCount != 1)
         return 23;
-    if (!applyScheduledColor(strength(391)) || !ours || !equalColor(screen, tint(-33)) ||
+    if (!applyScheduledColor(strength(391)) || !confirmedTint || !equalColor(screen, tint(-33)) ||
         startsCount != 2)
         return 24;
     if (!applyScheduledColor(0, keepSession(true, 540)) || initialized || colorApi.module ||
@@ -198,7 +200,7 @@ int main() {
         return 30;
     screen = tint(650);
     auto count = writes;
-    if (applyScheduledColor(-33) || writes != count || ours)
+    if (applyScheduledColor(-33) || writes != count || confirmedTint)
         return 31;
     if (!applyScheduledColor(0, false) || initialized || colorApi.module || writes != count)
         return 32;

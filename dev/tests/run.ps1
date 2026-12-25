@@ -1,9 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-param([switch]$LocalColor)
+param(
+    [switch]$LocalColor, # Retained for existing build commands.
+    [switch]$StandardColor
+)
 $options = @()
-if ($LocalColor) { $options += '-DBW_LOCAL_COLOR' }
+if ($StandardColor) { $options += '-DBW_STANDARD_COLOR' }
 $ErrorActionPreference='Stop'
-foreach($test in 'shell-test','arena-test','monitor-worker','tray-state','popup','power-menu'){
+if ($LocalColor -and $StandardColor) { throw 'Choose only one color mode.' }
+foreach($test in 'shell-test','arena-test','monitor-worker','tray-state','flux-test','popup','power-menu'){
+    if ($StandardColor -and $test -eq 'flux-test') { continue } # Adaptive handoff only.
     $destination=Join-Path ([IO.Path]::GetTempPath()) ("BrightWheel-{0}.exe" -f [guid]::NewGuid())
     try{
         & g++ @options -std=c++17 -DUNICODE -static -O2 "$PSScriptRoot/$test.cpp" -o $destination -lgdi32 -luser32 -lshell32

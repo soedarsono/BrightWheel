@@ -13,7 +13,8 @@ Start at `hover` in [tray.rs](src/tray.rs). It places a transparent input window
 | [src/tray.rs](src/tray.rs) | Icon tiers, hover label, menu order and the display picker. |
 | [src/display.rs](src/display.rs) | Laptop panel requests and external monitor controls. A `Drop` implementation releases each physical monitor handle. |
 | [src/display_worker.rs](src/display_worker.rs) | One on-demand thread discovers and reads external monitors, then coalesces brightness writes during scrolling. |
-| [src/flux.rs](src/flux.rs) | Local time → tint strength → color matrix. Tracks the last applied tint so another app’s filter is preserved. |
+| [src/flux.rs](src/flux.rs) | Local schedule and tint ownership. [Tests](src/flux/tests.rs) simulate failed writes and competing filters. |
+| [src/flux/desktop_color.rs](src/flux/desktop_color.rs) | Adaptive Flux tries the undocumented User32 API only on x64 version 10.0.26100.10248. Other versions and failed checks use Windows Magnification. |
 | [build.rs](build.rs) | Compiles the shared [Windows resources](../BrightWheel.rc), including the segment-heap manifest and four icons. |
 | [Cargo.toml](Cargo.toml) · [Cargo.lock](Cargo.lock) | The first selects Windows bindings and release settings. The second pins dependency versions. |
 | [.gitignore](.gitignore) | Keeps Cargo’s local build output out of Git. |
@@ -44,6 +45,6 @@ cargo +stable-x86_64-pc-windows-gnu build --release --locked
 .\target\release\brightwheel.exe --displays | Out-Host
 ```
 
-The tests also cover scroll timing, label formatting, the Flux schedule and brightness ranges. `--displays` lists compatible hardware. To try the tray, exit the installed BrightWheel and run `target\release\brightwheel.exe`. Both builds share preferences and a single-instance lock. For a temporary trial, leave **Start with Windows** as it is. Exit the mirror and open BrightWheel from Start to switch back.
+Add `--features standard-color` to the Cargo build command to use Magnification everywhere. The tests also cover scroll timing, label formatting, the Flux schedule and brightness ranges. `--displays` lists compatible hardware. To try the tray, exit the installed BrightWheel and run `target\release\brightwheel.exe`. Both builds share preferences and a single-instance lock. For a temporary trial, leave **Start with Windows** as it is. Exit the mirror and open BrightWheel from Start to switch back.
 
 To exercise the panel, menus and tint, exit both tray apps and run `.\target\release\brightwheel.exe --test | Out-Host`. This briefly changes brightness and color and attempts to restore them. [Apache 2.0 license](../../LICENSE.txt)
