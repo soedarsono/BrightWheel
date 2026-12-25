@@ -170,7 +170,7 @@ struct Scroll {
 } scroll;
 
 // Budget transitions happen at launch, first interaction and idle.
-constexpr SIZE_T activeKiB = 876, idleKiB = 224;
+constexpr SIZE_T activeKiB = 876, idleKiB = 320;
 constexpr UINT idleTimer = 6;
 constexpr UINT quietMs = 4500;
 bool idleBudget, trimRequested;
@@ -640,10 +640,20 @@ int runApp(HINSTANCE instance, const wchar_t* cmd) {
         SetTimer(owner, lcdSyncTimer, lcdSyncMs, nullptr);
         residentBudget(activeKiB);
         SetTimer(owner, idleTimer, 1500, nullptr);
+        // Reuse the LCD timer for one cleanup opportunity after startup workers retire.
+        unsigned startupTicks = 11;
         MSG msg;
         while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            if (msg.message == WM_TIMER && msg.hwnd == owner && msg.wParam == lcdSyncTimer && !msg.lParam) {
+                // Only the owner's callback-free LCD check can bypass normal dispatch.
+                if (startupTicks && --startupTicks == 0 && idleBudget && !active && !menuUp &&
+                    !monitorWorker.busy())
+                    K32EmptyWorkingSet(GetCurrentProcess());
+                handleTimer(lcdSyncTimer);
+            } else {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
             // Finish the idle transition after the timer handler unwinds.
             if (trimRequested)
                 finishIdle();

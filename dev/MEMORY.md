@@ -52,7 +52,13 @@ A [short-lived worker](monitor-worker.h) serializes slow DDC/CI calls. A single 
 
 [Adaptive Flux](README.md#adaptive-flux) stores the last confirmed tint and the pending request as two integer strengths. After a failed readback, the fallback reconstructs both matrices and checks the current desktop before writing. This avoids repeating a successful write or replacing an unrelated filter. A Windows update can change which API runs.
 
-After initialization BrightWheel requests a total working-set maximum of 876 KiB. It requests 224 KiB after 1.5 seconds of startup inactivity or 4.5 seconds after interaction. The timer defers trimming until the handler unwinds and the worker is quiet. New activity restores the active budget. Windows can reject these requests. Launch can exceed both figures, and reusing evicted pages can cause page faults. A soft fault can be satisfied from memory. [Working-set limits](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-setprocessworkingsetsizeex)
+After initialization BrightWheel requests a total working-set maximum of 876 KiB. It requests 320 KiB after 1.5 seconds of startup inactivity or 4.5 seconds after interaction. The timer defers trimming until the handler unwinds and the worker is quiet. New activity restores the active budget. Windows can reject these requests. Launch can exceed both figures, and reusing evicted pages can cause page faults. A soft fault can be satisfied from memory. [Working-set limits](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-setprocessworkingsetsizeex)
+
+Two Windows threads exited around 30 seconds into our startup traces. Heap pages became resident again even as private commit fell. A tighter working-set limit caused extra page faults. The main loop now handles the owner's periodic LCD check directly when the timer has no callback. It leaves other messages and nested menu loops on their usual paths.
+
+On the eleventh LCD check (roughly 33 seconds), the app makes one additional trim request if the idle budget is active and the UI and worker are quiet. It skips that opportunity when busy. No new timer or thread is needed. The interval is empirical. The two idle-only trials briefly reached 108–116 KiB of private RAM around thread exit.
+
+With warm Flux on, three launches on one Windows 11 laptop each settled at 40 KiB before use and 64 KiB about seven seconds after four rounds of hover, full and fractional scrolling, Settings and Sleep. Peak private commit ranged from 1,408 to 1,420 KiB. The previous build also settled at 64 KiB after use. Active page faults averaged 1.5% higher, with overlapping run ranges. Retest both cold and repeated interactions before adjusting the budget.
 
 The package sets the single-processor image flag. Windows chooses the logical processor. The monitor worker can still run while the UI waits for messages. Omit `-SingleCore` to compare unrestricted scheduling on another PC. Use `-SegmentHeap` to isolate the allocator change.
 
@@ -70,7 +76,7 @@ These measurements predate the grouped label redraws. The installed build ran wi
 
 Each row represents one fresh launch. Each interaction run checked 120 steps across three bursts, including fractional input, settings and Sleep dismissal. Timing ends when the app finishes painting. The panel's physical response takes additional time. Separate hardware checks changed the built-in display from 72% to 77% and back. No external DDC/CI display was attached.
 
-The front page rounds the Magnification peak and daytime idle sample to decimal MB. Total working set reached 6,132 KiB including shared pages and startup. The largest total working-set sample during interaction was 880 KiB. Driver versions, loaded modules, attached displays and usage can all change the results.
+Total working set reached 6,132 KiB including shared pages and startup. The largest total working-set sample during interaction was 880 KiB. Driver versions, loaded modules, attached displays and usage can all change the results.
 
 ## Check your own build
 
