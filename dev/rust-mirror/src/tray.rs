@@ -334,10 +334,9 @@ pub(super) unsafe fn build_menu(page: usize) -> HMENU {
 thread_local! {
     static PICKER: Cell<HMENU> = const { Cell::new(null_mut()) };
     static KEYBOARD_AT: Cell<Option<POINT>> = const { Cell::new(None) };
-    static WAS_ON_ICON: Cell<bool> = const { Cell::new(false) };
     static RESUME_WHEEL: Cell<i32> = const { Cell::new(0) };
     static OUTSIDE_SINCE: Cell<u64> = const { Cell::new(0) };
-    static TRACKED_MENU: Cell<Option<(RECT, u64)>> = const { Cell::new(None) };
+    static TRACKED_MENU: Cell<Option<(RECT, bool)>> = const { Cell::new(None) };
 }
 unsafe fn over_menu_at(p: POINT) -> bool {
     let h = WindowFromPoint(p);
@@ -348,14 +347,12 @@ unsafe fn over_menu_at(p: POINT) -> bool {
         && class[..6].iter().copied().eq("#32768".encode_utf16())
 }
 fn keep_power_menu(message: u32, delta: i32) -> bool {
-    TRACKED_MENU
-        .get()
-        .is_some_and(|(_, deadline)| deadline != 0)
+    TRACKED_MENU.get().is_some_and(|(_, power)| power)
         && (message == WM_MOUSEHWHEEL || (message == WM_MOUSEWHEEL && delta <= 0))
 }
 unsafe extern "system" fn tray_wheel(code: i32, msg: usize, data: isize) -> isize {
     if code == HC_ACTION as i32 && matches!(msg as u32, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) {
-        if let Some((anchor, deadline)) = TRACKED_MENU.get() {
+        if let Some((anchor, power)) = TRACKED_MENU.get() {
             let mouse = &*(data as *const MSLLHOOKSTRUCT);
             let on_menu = over_menu_at(mouse.pt);
             let on_icon = !on_menu && PtInRect(&anchor, mouse.pt) != 0;
@@ -364,7 +361,7 @@ unsafe extern "system" fn tray_wheel(code: i32, msg: usize, data: isize) -> isiz
                 if keep_power_menu(msg as u32, delta) {
                     return 1;
                 }
-                if deadline != 0 && on_icon && msg as u32 == WM_MOUSEWHEEL {
+                if power && on_icon && msg as u32 == WM_MOUSEWHEEL {
                     RESUME_WHEEL.set(delta);
                 }
                 EndMenu();
@@ -375,7 +372,7 @@ unsafe extern "system" fn tray_wheel(code: i32, msg: usize, data: isize) -> isiz
     CallNextHookEx(null_mut(), code, msg, data)
 }
 unsafe extern "system" fn check_menu(_: HWND, _: u32, _: usize, _: u32) {
-    let Some((anchor, deadline)) = TRACKED_MENU.get() else {
+    let Some((anchor, _)) = TRACKED_MENU.get() else {
         return;
     };
     let Some(p) = cursor() else {
@@ -388,30 +385,18 @@ unsafe extern "system" fn check_menu(_: HWND, _: u32, _: usize, _: u32) {
         }
         KEYBOARD_AT.set(None);
     }
-    let over_menu = over_menu_at(p);
-    let on_icon = !over_menu && PtInRect(&anchor, p) != 0;
-    if !WAS_ON_ICON.replace(on_icon) && on_icon {
-        EndMenu();
+    let mut margin = anchor;
+    InflateRect(&mut margin, 5, 5);
+    if over_menu_at(p) || PtInRect(&margin, p) != 0 {
+        OUTSIDE_SINCE.set(0);
         return;
     }
     let now = GetTickCount64();
-    if deadline != 0 {
-        let mut margin = anchor;
-        InflateRect(&mut margin, 5, 5);
-        if now < deadline && (over_menu || PtInRect(&margin, p) != 0) {
-            return;
-        }
-    } else {
-        if over_menu {
-            OUTSIDE_SINCE.set(0);
-            return;
-        }
-        if OUTSIDE_SINCE.get() == 0 {
-            OUTSIDE_SINCE.set(now);
-        }
-        if now - OUTSIDE_SINCE.get() < 2500 {
-            return;
-        }
+    if OUTSIDE_SINCE.get() == 0 {
+        OUTSIDE_SINCE.set(now);
+    }
+    if now - OUTSIDE_SINCE.get() < 5000 {
+        return;
     }
     EndMenu();
 }
@@ -421,12 +406,7 @@ unsafe extern "system" fn filter_menu_input(code: i32, wp: usize, lp: isize) -> 
         match msg.message {
             WM_KEYDOWN => {
                 OUTSIDE_SINCE.set(0);
-                if TRACKED_MENU
-                    .get()
-                    .is_some_and(|(_, deadline)| deadline == 0)
-                {
-                    KEYBOARD_AT.set(cursor());
-                }
+                KEYBOARD_AT.set(cursor());
             }
             WM_RBUTTONDOWN => return 1,
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_RBUTTONUP => {
@@ -435,8 +415,8 @@ unsafe extern "system" fn filter_menu_input(code: i32, wp: usize, lp: isize) -> 
                     return 1;
                 }
                 if msg.message == WM_MOUSEWHEEL
-                    && TRACKED_MENU.get().is_some_and(|(icon, deadline)| {
-                        deadline != 0
+                    && TRACKED_MENU.get().is_some_and(|(icon, power)| {
+                        power
                             && cursor().is_some_and(|p| PtInRect(&icon, p) != 0 && !over_menu_at(p))
                     })
                 {
@@ -480,21 +460,13 @@ pub(super) unsafe fn popup(mut page: usize, keyboard: bool) {
             PICKER.set(GetSubMenu(m, 2));
         }
         KEYBOARD_AT.set(if keyboard && page == 0 { initial } else { None });
-        TRACKED_MENU.set(Some((
-            r,
-            if page == 0 {
-                0
-            } else {
-                GetTickCount64() + 5000
-            },
-        )));
+        TRACKED_MENU.set(Some((r, page != 0)));
         let filter = SetWindowsHookExW(
             WH_MSGFILTER,
             Some(filter_menu_input),
             null_mut(),
             GetCurrentThreadId(),
         );
-        WAS_ON_ICON.set(cursor().is_some_and(|p| PtInRect(&r, p) != 0));
         let wheel = SetWindowsHookExW(WH_MOUSE_LL, Some(tray_wheel), GetModuleHandleW(null()), 0);
         let timer = SetTimer(owner, 7, 100, Some(check_menu));
         let item = TrackPopupMenuEx(

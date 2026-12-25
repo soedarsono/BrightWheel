@@ -22,7 +22,7 @@ New-Item -ItemType Directory -Path $stage | Out-Null
 try {
     Copy-Item -LiteralPath "$PSScriptRoot\setup.nsi" -Destination $stage
     Copy-Item -LiteralPath "$PSScriptRoot\..\LICENSE.txt" -Destination "$stage\LICENSE"
-    & "$PSScriptRoot\build.ps1" -OutputFile "$stage\BrightWheel.exe"
+    & "$PSScriptRoot\build.ps1" -SingleCore -OutputFile "$stage\BrightWheel.exe"
     Protect-BrightWheelReleaseFile "$stage\BrightWheel.exe"
     & $compiler /V2 /DMAKE_REMOVER "$stage\setup.nsi"
     if($LASTEXITCODE){throw 'Could not compile uninstaller generator'}

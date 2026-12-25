@@ -22,7 +22,15 @@ use windows_sys::{
             },
             Threading::*,
         },
-        UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+        UI::{
+            HiDpi::*,
+            Input::{
+                GetCurrentInputMessageSource, KeyboardAndMouse::*, IMDT_TOUCHPAD,
+                INPUT_MESSAGE_SOURCE,
+            },
+            Shell::*,
+            WindowsAndMessaging::*,
+        },
     },
 };
 mod display;
@@ -74,6 +82,7 @@ const SHOW_POWER_MENU: i32 = 101;
 struct Scroll {
     carry: i32,
     amount: i32,
+    precision: bool,
     last: u64,
     since: u64,
 }
@@ -90,22 +99,28 @@ impl Scroll {
         self.carry %= 120;
         ticks
     }
-    fn apply(&mut self, delta: i32, now: u64, level: i32, step: i32) -> i32 {
+    fn apply(&mut self, delta: i32, now: u64, level: i32, step: i32, touchpad: bool) -> i32 {
         let gap = now.saturating_sub(self.last) > 430;
         if gap || delta > 0 || level != 0 {
             self.since = 0;
-            self.amount = 0
+            self.amount = 0;
+            self.precision = false;
         }
         if delta < 0 && level == 0 {
             self.last = now;
-            if self.since == 0 {
+            if self.amount == 0 {
                 self.since = now
             }
+            self.precision |= touchpad || delta % 120 != 0;
             self.amount -= delta;
             self.carry = 0;
-            if now - self.since >= 500 && self.amount >= 180 {
-                self.since = 0;
-                self.amount = 0;
+            let (delay, units) = if self.precision {
+                (250, 90)
+            } else {
+                (500, 180)
+            };
+            if now.saturating_sub(self.since) >= delay && self.amount >= units {
+                *self = Self::default();
                 return SHOW_POWER_MENU;
             }
             return 0;
@@ -385,7 +400,12 @@ unsafe fn wheel(d: i32) {
         edit(|u| u.scroll = Scroll::default());
         0
     } else {
-        let next = edit(|u| u.scroll.apply(d, t, u.level, u.step));
+        let mut input = INPUT_MESSAGE_SOURCE::default();
+        let touchpad = level == 0
+            && d < 0
+            && GetCurrentInputMessageSource(&mut input) != 0
+            && input.deviceType == IMDT_TOUCHPAD;
+        let next = edit(|u| u.scroll.apply(d, t, u.level, u.step, touchpad));
         if next == level {
             return;
         }
@@ -776,11 +796,13 @@ mod tests {
     #[test]
     fn gesture() {
         let mut s = Scroll::default();
-        assert_eq!(s.apply(-60, 200, 0, 5), 0);
-        assert_eq!(s.apply(-60, 500, 0, 5), 0);
-        assert_eq!(s.apply(-59, 699, 0, 5), 0);
-        assert_eq!(s.apply(-1, 700, 0, 5), SHOW_POWER_MENU);
-        assert_eq!(s.apply(-120, 2500, 0, 5), 0);
+        assert_eq!(s.apply(-120, 100, 0, 5, false), 0);
+        assert_eq!(s.apply(-120, 350, 0, 5, false), 0);
+        assert_eq!(s.apply(-120, 600, 0, 5, false), SHOW_POWER_MENU);
+        assert_eq!(s.apply(-45, 700, 0, 5, false), 0);
+        assert_eq!(s.apply(-45, 950, 0, 5, false), SHOW_POWER_MENU);
+        assert_eq!(s.apply(-120, 1200, 0, 5, true), 0);
+        assert_eq!(s.apply(-120, 1450, 0, 5, true), SHOW_POWER_MENU);
     }
     #[test]
     fn color_schedule() {

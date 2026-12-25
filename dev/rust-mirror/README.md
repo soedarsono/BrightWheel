@@ -1,6 +1,6 @@
 # BrightWheel in Rust
 
-A source-only companion to the [C++ release](../BrightWheel.cpp) for Windows 11 x64. Both use the same Windows APIs, tray icons and Flux schedule. The Rust version uses the standard library and the `windows-sys` bindings. The [installer](../../README.md#launch-install-or-uninstall) ships C++.
+A source-only companion to the [C++ release](../BrightWheel.cpp) for Windows 11 x64. The mirror shares the tray icons, gesture thresholds, five-second menu timeout and Flux schedule. It uses native menus while the C++ app normally draws its own popup. The Rust version uses the standard library and the `windows-sys` bindings. The [installer](../../README.md#launch-install-or-uninstall) ships C++.
 
 ## Follow one scroll
 

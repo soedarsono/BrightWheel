@@ -17,6 +17,7 @@ Icon "${NSISDIR}\Contrib\Graphics\Icons\arrow2-install.ico"
 UninstallIcon "${NSISDIR}\Contrib\Graphics\Icons\arrow2-uninstall.ico"
 SetCompressor /SOLID lzma
 SetOverwrite on
+SetDateSave off ; Keep installer bytes stable across rebuilds of identical files.
 AutoCloseWindow true
 ShowInstDetails nevershow
 ShowUninstDetails nevershow

@@ -34,7 +34,7 @@ For external monitors, enable **DDC/CI** in the monitor's own menu.
 
 ## Low-RAM design
 
-With Flux on, BrightWheel peaks at **about 4 MB of private commit RAM (more than 12x smaller than early versions).** **~0.5 MB of private RAM used at idle.**
+With Flux on, BrightWheel peaks at **about 1.6 MB of private commit RAM (more than 12x smaller than early versions).** **~0.09 MB of private RAM used at idle.**
 
 ## Flux mode
 

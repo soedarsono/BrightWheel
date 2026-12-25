@@ -1,4 +1,6 @@
+#ifndef BW_CLASSIC_HEAP
 1 24 "BrightWheel.manifest"
+#endif
 
 100 ICON "sun0.ico"
 

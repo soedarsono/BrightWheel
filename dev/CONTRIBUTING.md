@@ -7,9 +7,9 @@ Start with the [build instructions](README.md#build-and-test). Keep changes focu
 | Area | Entry points |
 | --- | --- |
 | LCD device access | `panel`, `readPanel`, `writePanelValue` |
-| Local-time schedule and desktop color | `strength`, `tint`, `setColor`, `schedule` |
+| [Local-time schedule and desktop color](flux.h) | `strength`, `tint`, `setColor`, `schedule` |
 | Icons, input and readout | `sun`, `Scroll::apply`, `hover`, `paint` |
-| Menus and power actions | `build`, `popup`, `power` |
+| [Menu rows](choices.h), [popup](lite-window.h) and power actions | `build`, `popup`, `power` |
 | Windows messages and lifecycle | `proc`, `runApp`, `entry` |
 
 ## Before submitting a change

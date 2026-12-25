@@ -1,0 +1,89 @@
+# How BrightWheel keeps memory low
+
+[Build instructions](README.md#build-and-test) · [Tray and input](BrightWheel.cpp) · [Regression tests](tests/)
+
+A useful measurement starts with a fresh launch. Hover, scroll, open both menus and leave the app alone. Three different costs show up along that path.
+
+| Windows counter | What it answers | What moves it |
+| --- | --- | --- |
+| Peak private commit | How much private memory did Windows have to back at the busiest instant? | Overlap between initialization, heaps, stacks, writable DLL pages and driver work |
+| Private working set | How much physical RAM currently holds private pages for this process? | Pages touched recently, working-set policy and memory pressure |
+| Total working set | How much physical memory is currently mapped into the process, including shared pages? | All of the above plus code, fonts and other shareable mappings |
+
+A page can leave RAM while the process still owns its committed storage. The peak counter also remembers an earlier high point until the process exits. This is why we measure both the cost of first use and the cost of keeping the icon around. [Windows process memory counters](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex2)
+
+## A launch, a gesture and a return to idle
+
+### Keep initialization work from overlapping
+
+[build.ps1](build.ps1) compiles one native x64 program with size optimization, link-time optimization, a custom entry point and no linked C++ runtime. The linker drops unused sections. The code sets nonzero defaults explicitly in `initializeDefaults`, allowing writable globals to start in zero-filled storage. [Text](text.h) builds short labels in caller-owned buffers. The usual launch has no switches, so `entry` can skip command-line tokenization.
+
+The previous executable linked Shell32 at startup. The build now checks for exactly three direct DLL imports, Kernel32, User32 and Gdi32. Windows still loads other modules. [ShellModule](tray-shell.h) gives the initial icon registration its own short-lived Shell32 reference. Subsequent tray queries share a cached reference. A call releases only the reference it owns, even when Windows calls back into the app. [Registry](registry.h) tries the registry API set before loading Advapi32. The power library is requested only for Sleep.
+
+The packaged app uses the classic heap. It asks Windows to reclaim unused heap resources before creating windows and once more after startup, when the shell, fonts and regions are ready. Between those two points it requests a working-set trim before registering the tray icon. Flux still starts immediately after registration. Heap reclamation may release committed pages. A working-set trim can only evict resident pages. [Heap optimization](https://learn.microsoft.com/en-us/windows/win32/api/heapapi/nf-heapapi-heapsetinformation) · [Working-set trimming](https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-emptyworkingset)
+
+### Make each scroll cheap
+
+The UI thread keeps one shared-access LCD handle. The first write queries supported percentages and records all 101 possibilities in four 32-bit words. [PanelLevels](displays.h) chooses a supported step in the requested direction, including on panels with gaps between levels. A failed query invalidates the handle. A failed write may already have reached the panel, so the code avoids blindly repeating it.
+
+The app reads the panel on hover and again at the start of a gesture. Inside a burst it keeps the in-flight level because a driver can briefly return the previous value. A three-second LCD check picks up changes from hardware keys without a persistent power-setting subscription. It skips menus, recent scrolls and external displays. The extra idle wakeup buys a predictable refresh interval for the tray icon.
+
+The percentage repaints on each change. Explorer receives an icon update only on a transition between 0, 1–33, 34–66 and 67–100%. The four icons are compiled resources. [Fonts](fonts.h) caches the two font handles and line metrics by DPI. Simple labels can use glyph indices directly, while names that need shaping or fallback use Windows text rendering. Rounded window regions are replaced only when the geometry changes.
+
+### Reuse one popup and bound temporary storage
+
+[LitePopup](lite-window.h) reuses one window for settings, the display picker, Sleep and More. Hovering usually invalidates just the old and new rows. The normal path needs no mouse hook. If the window cannot be created, the native menu uses the same [command definitions](choices.h) and [row painter](menu-paint.h).
+
+The 12 settings rows share a fixed [arena](arena.h). Each row holds a command, flags and a borrowed label. Resetting the arena rewinds one index. Only trivially copyable records belong here. Handles and other resources still need explicit cleanup. A separate [scan arena](scan-space.h) lets the monitor worker enumerate devices while the UI owns its rows.
+
+At a confirmed 0%, a downward touchpad gesture needs 250 ms and 90 wheel units. A conventional wheel needs 500 ms and 180 units. Both conditions must hold. The step that reaches zero is excluded. A reversal or a gap over 430 ms resets the attempt. [Windows input-source reporting](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getcurrentinputmessagesource) identifies touchpads where available. Fractional deltas also qualify, so some precision mice can use the shorter gesture.
+
+Both menu implementations share a five-second pointer-away timer. Returning to the icon, the gap or the menu resets it. Keyboard navigation pauses the countdown until the pointer moves. Scrolling up dismisses Sleep. A further downward scroll leaves it available.
+
+### Keep hardware work proportional to the hardware present
+
+A laptop with a working built-in panel can launch without loading the external-monitor API. Opening the picker starts discovery when necessary. The common case fits two temporary physical-monitor records and two retained displays in fixed storage. Larger inventories grow on the heap. Before reusing those records, the owner closes the physical handles and releases the library.
+
+A [short-lived worker](monitor-worker.h) serializes slow DDC/CI calls. A single pending request holds the latest absolute target. A worker waiting on the driver holds no queue lock, and no worker waits between bursts. The [display lifecycle](README.md#asynchronous-external-monitor-controls) covers reconnection, failure recovery and safe shutdown. A displayed 0% can be rounded, so an external monitor must confirm its raw minimum before the power menu opens.
+
+### Schedule color changes and give back cold pages
+
+[Flux](flux.h) reads the clock once per schedule update. It skips identical minutes, checking at least every half hour while enabled. It compares the current color matrix with its last successful write before changing or restoring it. If another program owns the tint, Flux pauses and retries once per minute. Reusing the paused session avoids repeated initialization. Returning to neutral releases the session, except for the single neutral minute at 06:30 between warm and cool.
+
+The release uses the Windows Magnification API. The optional [local color experiment](desktop-color.h) uses undocumented User32 functions on one tested x64 version. Other versions fall back to Magnification. A Windows update can therefore change the memory profile.
+
+After initialization BrightWheel requests a total working-set maximum of 876 KiB. It requests 224 KiB after 1.5 seconds of startup inactivity or 4.5 seconds after interaction. The timer defers trimming until the handler unwinds and the worker is quiet. New activity restores the active budget. Windows can reject these requests. Launch can exceed both figures, and reusing evicted pages can cause page faults. A soft fault can be satisfied from memory. [Working-set limits](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-setprocessworkingsetsizeex)
+
+The package sets the single-processor image flag. Windows chooses the logical processor. The monitor worker can still run while the UI waits for messages. Omit `-SingleCore` to compare unrestricted scheduling on another PC. Use `-SegmentHeap` to isolate the allocator change.
+
+## Measurements on one Windows 11 x64 laptop
+
+The packaged executable and the local color build each ran for 31.5 seconds with Flux enabled during its neutral daytime interval. The gesture runs used instrumented copies with a real Explorer icon, real LCD queries, simulated brightness writes and disabled power actions. Two simulated clock times exercised the cool and warm filters. The observer verified each color matrix independently.
+
+| Build and local time | Peak private commit | Highest sampled private RAM during interaction | Private RAM after idle | 95th percentile input to paint |
+| --- | ---: | ---: | ---: | ---: |
+| Release, 07:55 | 1,548 KiB | 268 KiB | 56 KiB | 4.44 ms |
+| Release, 20:00 | 1,540 KiB | 260 KiB | 56 KiB | 4.77 ms |
+| Local color, 07:55 | 1,400 KiB | 248 KiB | 60 KiB | 4.27 ms |
+| Local color, 20:00 | 1,408 KiB | 260 KiB | 56 KiB | 4.13 ms |
+| Release, daytime idle | 1,400 KiB | — | 84 KiB | — |
+| Local color, daytime idle | 1,392 KiB | — | 92 KiB | — |
+
+Each interaction run started a fresh process and checked 120 steps across three bursts, including fractional input, settings and Sleep dismissal. Timing ends when the app finishes painting. The panel's physical response takes additional time. Separate hardware checks changed the built-in display from 22% to 27% and back. No external DDC/CI display was attached.
+
+The front page rounds the highest observed release commit and the daytime release idle sample to decimal MB. Total working set reached 6,128 KiB during a release run, including shared pages and startup. The largest total working-set sample during interaction was 880 KiB. Driver versions, loaded modules, attached displays and usage can all change the results.
+
+## Check your own build
+
+Start one copy, enable Flux and run this in PowerShell. Take another sample after opening the menus, then wait 30 seconds and repeat. Restart the process before comparing a second build. The peak includes everything since launch.
+
+```powershell
+Get-CimInstance Win32_PerfRawData_PerfProc_Process -Filter "Name LIKE 'BrightWheel%'" |
+    Select-Object IDProcess,
+        @{n='PeakCommitKiB'; e={$_.PageFileBytesPeak / 1KB}},
+        @{n='CurrentCommitKiB'; e={$_.PrivateBytes / 1KB}},
+        @{n='PrivateResidentKiB'; e={$_.WorkingSetPrivate / 1KB}},
+        @{n='TotalResidentKiB'; e={$_.WorkingSet / 1KB}}
+```
+
+This snapshot can miss short resident spikes. For a detailed trace, sample from a separate observer with `GetProcessMemoryInfo` and record the process ID, elapsed time, active display, tint, page faults and input latency. Compare a fresh launch, first hover, repeated use and return to idle. Keep the same clock phase, hardware and workload for both builds.

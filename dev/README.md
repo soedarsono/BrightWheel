@@ -1,6 +1,6 @@
 # BrightWheel development
 
-[App and downloads](../README.md) · [C++ source](BrightWheel.cpp) · [Contributing](CONTRIBUTING.md)
+[App and downloads](../README.md) · [C++ source](BrightWheel.cpp) · [Memory design and measurements](MEMORY.md) · [Contributing](CONTRIBUTING.md)
 
 [Rust learning mirror](rust-mirror/) — follow the same tray gesture, brightness change and Flux schedule in Rust.
 
@@ -16,7 +16,7 @@ Open PowerShell in `dev`. Adjust the MSYS2 path if needed.
 
 ```powershell
 $env:Path = "C:\msys64\mingw64\bin;$env:Path"
-.\build.ps1
+.\build.ps1 -SingleCore
 .\BrightWheel.exe
 ```
 
@@ -28,16 +28,18 @@ $env:Path = "C:\msys64\mingw64\bin;$env:Path"
 
 Exit codes — `0` passed, `4` brightness unavailable, `5` check failed.
 
-The [tray test](tests/tray-state.cpp) simulates hardware-key notifications and conflicting color filters. The [monitor test](tests/monitor-worker.cpp) runs against simulated DDC/CI devices with 50 ms calls. The [menu test](tests/power-menu.cpp) briefly opens native menus and moves the pointer. It disables power actions. Run these from `dev`.
+Run `.\tests\run.ps1` to exercise the tray, panel, monitor worker, memory allocation, Flux schedule and both menu implementations. The tests simulate hardware writes and disable power actions.
 
-```powershell
-foreach ($name in 'tray-state', 'monitor-worker', 'power-menu') {
-    g++ -DUNICODE -std=c++17 -O2 -static "tests/$name.cpp" -lgdi32 -lshell32 -luser32 -lkernel32 -o "tests/$name.exe"
-    if ($LASTEXITCODE) { throw "Build failed for $name" }
-    & "./tests/$name.exe"
-    if ($LASTEXITCODE) { throw "Failed $name" }
-}
-```
+### Optional local build
+
+The standard build uses the documented Windows Magnification API. The `-LocalColor` experiment calls undocumented User32 color functions only on the tested x64 User32 version 10.0.26100.10248. A version mismatch, missing exports or failed initialization selects the standard API. A Windows update can change the memory cost. Keep this experiment local.
+
+~~~powershell
+.\build.ps1 -SingleCore -LocalColor -OutputFile .\BrightWheel-local.exe
+.\tests\run.ps1 -LocalColor
+~~~
+
+The packaged build uses `-SingleCore` to restrict the process to one logical processor. Omit it for unrestricted scheduling. `-SegmentHeap` selects the previous heap allocator.
 
 ## Package
 
@@ -47,10 +49,10 @@ Run `.\package.ps1` with NSIS 3.13 on PATH, or pass `-MakeNSIS 'C:\path\to\maken
 
 The read-only `--displays` option reports the laptop brightness interface and physical monitors exposing DDC/CI brightness. BrightWheel checks hardware after a display change or resume. Display choices apply to the current session.
 
-- **Brightness.** The first write checks which levels the built-in panel accepts. If a hardware key changes brightness during a scroll, BrightWheel checks the panel again before the next step or after 500 ms. The hover label uses a single GDI text call with an opaque background. A leave notification hides it. The fallback pointer check slows from 360 ms to 1.2 seconds during a stationary hover.
-- **Menus.** At the confirmed minimum, scroll down for at least half a second and 180 wheel-delta units to open Sleep. Further downward input keeps it open. Scrolling up over the sun dismisses it and raises brightness. A right-click, pointer departure or five-second timeout also closes it. Scrolling closes settings. The 2.5-second pointer-away timeout pauses during keyboard navigation.
-- **Flux.** A desktop color matrix follows the [local schedule](../README.md#flux-mode). If another program owns the tint, BrightWheel leaves it alone and checks again once a minute. It reuses the session because restarting it increased resident RAM and repeatedly unloading the DLL raised peak commit. Returning to neutral or turning off Flux releases the DLL after a successful restore.
-- **Memory.** The app directly imports four Windows DLLs. It uses the segment heap and asks Windows to release unused heap pages before creating the tray. A one-shot timer repeats that cleanup and trims the working set 8 seconds after launch or 30 seconds after interaction. The working set can grow again as Windows touches those pages.
+- **Brightness.** The first write checks which levels the built-in panel accepts. If a hardware key changes brightness during a scroll, BrightWheel checks the panel again before the next step or after 500 ms. Simple labels use glyph indices from the selected font. Other text uses normal Windows shaping. Leaving the icon hides the readout. The fallback pointer check slows from 360 ms to 1.2 seconds during a stationary hover.
+- **Menus.** The popup and native fallback share [the same commands](choices.h). At zero, scroll down for 250 ms and 90 wheel units with a touchpad or fractional wheel, or 500 ms and 180 units with a conventional wheel. Downward scrolling keeps Sleep open. Scroll up to dismiss it or right-click to close it. Settings closes on scroll. All menus wait five seconds after the pointer leaves the menu and icon. Returning resets the timer.
+- **Flux.** A desktop color matrix follows the [local schedule](../README.md#flux-mode). If another program owns the tint, BrightWheel leaves it alone and checks again once a minute. It reuses the session because restarting it increased resident RAM and repeatedly unloading the DLL raised peak commit. Returning to neutral or turning off Flux releases the session after a successful restore, except for the one-minute neutral transition at 06:30.
+- **Memory.** BrightWheel imports Kernel32, User32 and Gdi32 directly. It uses the classic heap, compiled tray icons and fixed storage for menu rows and small monitor lists. The idle timer requests a smaller working set after 1.5 seconds at startup and 4.5 seconds after activity. The built-in panel is checked every three seconds and at gesture boundaries. Working-set limits affect resident pages and cannot cap private commit.
 - **Settings.** The app stores step size and Flux under `HKCU\Software\BrightWheel`. The startup check compares the current executable with the Run entry. Installation migrates an existing BrightWheel startup entry to the installed path.
 
 ## Asynchronous external monitor controls
@@ -80,7 +82,7 @@ Before discovery and reads moved to the worker, a Windows 11 test with warm Flux
 | C++ on-demand thread | 3.5 ms | 192 ms | 3 | 4.06 MiB |
 | Rust on-demand thread | 2.5 ms | 193 ms | 3 | 4.07 MiB |
 
-Input acknowledgement measures when the tray processed the step. The test did not measure pixel response or real monitor timing. With only the built-in display, the old and new C++ builds both measured 504 KiB of idle private resident memory on this laptop. Physical DDC/CI validation is still pending.
+Input acknowledgement measures when the tray processed the step. The test did not measure pixel response or real monitor timing. The earlier worker comparison measured 504 KiB of idle private resident memory on the built-in panel before the compact menu changes. Physical DDC/CI validation is still pending.
 
 ## Sign a release
 
