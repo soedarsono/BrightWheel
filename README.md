@@ -34,7 +34,16 @@ For external monitors, enable **DDC/CI** in the monitor's own menu.
 
 ## Low-RAM design
 
-With Flux on, BrightWheel peaks at **about 1.6 MB of private commit RAM (more than 12x smaller than early versions).** **~0.09 MB of private RAM used at idle.**
+With Flux on, BrightWheel used **96 KiB of private RAM at idle** on one Windows 11 laptop. Peak private commit was about **1.6 MB**, less than one-twelfth of early builds.
+
+| Windows 11 control | Private resident RAM | RAM vs. idle BrightWheel |
+| --- | ---: | ---: |
+| BrightWheel, idle | 96 KiB | 1.0× |
+| Classic Volume Mixer, open | 3.66 MiB | 39.0× |
+| Quick Settings, open | +40.85 MiB | 435.8× |
+| Quick Settings, highest sample while opening | +56.90 MiB | 607.0× |
+
+Quick Settings figures show the increase over ShellHost’s idle baseline for the whole panel, including volume and brightness. These ratios compare open Windows controls with an idle tray app. Results vary by PC.
 
 ## Flux mode
 
