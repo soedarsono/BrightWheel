@@ -34,16 +34,20 @@ For external monitors, enable **DDC/CI** in the monitor's own menu.
 
 ## Low-RAM design
 
-With Flux on, BrightWheel used **96 KiB of private RAM at idle** on one Windows 11 laptop. Peak private commit was about **1.6 MB**, less than one-twelfth of early builds.
+With Flux on, BrightWheel used **48 KiB at idle** and peaked at **996 KiB of private resident RAM** during launch. Peak private commit was **1.41 MiB**, less than one-twelfth of early builds.
 
-| Windows 11 control | Private resident RAM | RAM vs. idle BrightWheel |
-| --- | ---: | ---: |
-| BrightWheel, idle | 96 KiB | 1.0× |
-| Classic Volume Mixer, open | 3.66 MiB | 39.0× |
-| Quick Settings, open | +40.85 MiB | 435.8× |
-| Quick Settings, highest sample while opening | +56.90 MiB | 607.0× |
+| Windows 11 app | Idle (KiB) | Idle vs. BrightWheel | Peak (KiB) | Peak vs. BrightWheel |
+| --- | ---: | ---: | ---: | ---: |
+| **BrightWheel (Flux on)** | 48 | 1.0× | 996 | 1.0× |
+| Volume Mixer (classic) | 3,792 | 79.0× | 3,792 | 3.8× |
+| Windows Mobility Center | 4,280 | 89.2× | 4,592 | 4.6× |
+| Color Management | 2,104 | 43.8× | 2,104 | 2.1× |
+| ClearType Text Tuner | 2,840 | 59.2× | 3,104 | 3.1× |
+| Character Map | 2,936 | 61.2× | 2,936 | 2.9× |
+| About Windows | 2,052 | 42.8× | 2,052 | 2.1× |
+| Calculator | 44,616 | 929.5× | 45,956 | 46.1× |
 
-Quick Settings figures show the increase over ShellHost’s idle baseline for the whole panel, including volume and brightness. These ratios compare open Windows controls with an idle tray app. Results vary by PC.
+One launch per app on the same Windows 11 laptop. We sampled each main process’s private working set for 15 seconds. Idle is the median of the last five seconds. Peak is the highest sample over all 15 seconds. BrightWheel runs in the tray while the other apps open windows. Results vary by PC.
 
 ## Flux mode
 
