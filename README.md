@@ -34,7 +34,7 @@ For external monitors, enable **DDC/CI** in the monitor's own menu.
 
 ## Low-RAM design
 
-With Flux on, BrightWheel used **48 KiB at idle** and peaked at **996 KiB of private resident RAM** during launch. Peak private commit was **1.41 MiB**, less than one-twelfth of early builds.
+With Flux on, BrightWheel used **48–92 KiB at idle** and peaked at **996 KiB of private resident RAM** during launch. Peak private commit was **1.41 MiB**, less than one-twelfth of early builds.
 
 | Windows 11 app | Idle (KiB) | Idle vs. BrightWheel | Peak (KiB) | Peak vs. BrightWheel |
 | --- | ---: | ---: | ---: | ---: |
@@ -47,7 +47,7 @@ With Flux on, BrightWheel used **48 KiB at idle** and peaked at **996 KiB of pri
 | About Windows | 2,052 | 42.8× | 2,052 | 2.1× |
 | Calculator | 44,616 | 929.5× | 45,956 | 46.1× |
 
-One launch per app on the same Windows 11 laptop. We sampled each main process’s private working set for 15 seconds. Idle is the median of the last five seconds. Peak is the highest sample over all 15 seconds. BrightWheel runs in the tray while the other apps open windows. Results vary by PC.
+One launch per app on the same Windows 11 laptop. We sampled each main process’s private working set for 15 seconds. The table uses the median of the last five seconds for idle (48 KiB for BrightWheel). Peak is the highest sample over all 15 seconds. BrightWheel runs in the tray while the other apps open windows. Results vary by PC.
 
 ## Flux mode
 
