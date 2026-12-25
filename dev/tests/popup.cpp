@@ -69,20 +69,20 @@ static void CALLBACK test(HWND, UINT, UINT_PTR, DWORD) {
     case 10:
         ok &= IsWindowVisible(pad) && WindowFromPoint(cursor) == pad;
         SendMessageW(pad, WM_MOUSEWHEEL, MAKEWPARAM(0, -30), 0);
-        ok &= resumeWheel == -30;
+        ok &= session.wheel == -30;
         break;
     case 11:
         SendMessageW(owner, WM_POINTERWHEEL, MAKEWPARAM(1, 24), 0);
-        ok &= resumeWheel == 24;
+        ok &= session.wheel == 24;
         break;
     case 12:
         cursor = {500, 520};
         SendMessageW(h, WM_MOUSEWHEEL, MAKEWPARAM(0, 120), 0);
-        ok &= !resumeWheel;
+        ok &= !session.wheel;
         break;
     case 13:
         SendMessageW(h, WM_POINTERHWHEEL, MAKEWPARAM(1, 30), 0);
-        ok &= !resumeWheel;
+        ok &= !session.wheel;
         break;
     case 9:
         key(VK_HOME);
@@ -131,6 +131,14 @@ int main() {
             return 10;
         if (GetMenuItemCount(native) != int(rowArena.used))
             return 11;
+        if (page == MenuPage::Settings) {
+            HMENU picker = GetSubMenu(native, 2);
+            if (GetMenuItemID(native, 0) != MenuId::exit || GetMenuItemID(native, 1) != MenuId::displaySettings ||
+                !picker || GetMenuState(picker, MenuId::rescan, MF_BYCOMMAND) == UINT(-1) ||
+                GetMenuItemID(native, 10) != MenuId::startup || GetMenuItemID(native, 11) != MenuId::flux ||
+                !(GetMenuState(native, MenuId::flux, MF_BYCOMMAND) & MF_CHECKED))
+                return 20;
+        }
         for (size_t i = 0; i < rowArena.used; ++i) {
             const Choice& row = rowArena.slots[i];
             UINT flags = GetMenuState(native, int(i), MF_BYPOSITION);
@@ -149,17 +157,31 @@ int main() {
         rowArena.reset();
         DestroyMenu(native);
     }
+    // All pages have been warmed above. Repeatedly create and destroy the
+    // nested native menus, including the display picker owned by Settings.
+    const auto process = GetCurrentProcess();
+    const DWORD users = GetGuiResources(process, GR_USEROBJECTS);
+    const DWORD graphics = GetGuiResources(process, GR_GDIOBJECTS);
+    for (int i = 0; i < 500; ++i) {
+        for (MenuPage page : {MenuPage::Settings, MenuPage::Sleep, MenuPage::More}) {
+            HMENU menu = build(page);
+            if (!menu || !DestroyMenu(menu) || rowArena.used) return 21;
+        }
+    }
+    if (GetGuiResources(process, GR_USEROBJECTS) != users ||
+        GetGuiResources(process, GR_GDIOBJECTS) != graphics) return 22;
+    puts("PASS: 1,500 native menu lifetimes with stable USER and GDI counts");
     puts("PASS: shared settings, sleep and power rows match the native fallback");
-    trackedMenu = nullptr;
+    session.native = nullptr;
     int expect[] = {24, 23, 0, 0, 0, 0, 0, 0, 21, 0, 0, 0, 0, 0};
     for (trial = 0; trial < int(sizeof(expect) / sizeof(*expect)); ++trial) {
         cursor = {500, 570};
-        phase = resumeWheel = 0;
-        keyboardMenu = trial == 7;
-        if (keyboardMenu)
+        phase = session.wheel = 0;
+        session.keyboard = trial == 7;
+        if (session.keyboard)
             cursor = {0, 0};
-        keyboardPointer = cursor;
-        outsideSince = 0;
+        session.keyboardAt = cursor;
+        session.outsideSince = 0;
         auto start = GetTickCount64();
         SetTimer(owner, 79, 100, test);
         int result = liteTrack({485, 550, 515, 590});
@@ -186,7 +208,7 @@ int main() {
                     return;
                 }
                 SendMessageW(liteActive->h, WM_LBUTTONUP, 0, 0);
-                ok = powerPage && !liteActive->done && rowArena.used == 2;
+                ok = session.powerPage && !liteActive->done && rowArena.used == 2;
                 PostMessageW(liteActive->h, WM_KEYDOWN, VK_ESCAPE, 0);
             }))
             return 15;

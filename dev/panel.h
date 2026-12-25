@@ -9,8 +9,7 @@ struct PanelLevels {
     BYTE queryAttempts = 0;
     bool any = false;
     void include(unsigned percent) {
-        if (percent > 100)
-            return;
+        if (percent > 100) return;
         supported[percent / 32] |= DWORD(1) << (percent % 32);
         any = true;
     }
@@ -22,8 +21,7 @@ struct PanelLevels {
         // A transient failure gets one more try on a later write. Stop probing
         // unsupported drivers until the panel cache is invalidated.
         constexpr BYTE maxAttempts = 2;
-        if (queryAttempts == maxAttempts)
-            return;
+        if (queryAttempts == maxAttempts) return;
         BYTE levels[256] = {};
         DWORD length = 0;
         ++queryAttempts;
@@ -36,15 +34,12 @@ struct PanelLevels {
     }
 
     int target(int current, int requested) const {
-        if (current < 0 || current > 100 || requested < 0 || requested > 100)
-            return -1;
-        if (!any || supports(requested) || current == requested)
-            return requested;
+        if (current < 0 || current > 100 || requested < 0 || requested > 100) return -1;
+        if (!any || supports(requested) || current == requested) return requested;
         const int direction = requested > current ? 1 : -1;
         int best = current, nearest = 101;
         for (int i = current + direction; i >= 0 && i <= 100; i += direction) {
-            if (!supports(i))
-                continue;
+            if (!supports(i)) continue;
             const int distance = i > requested ? i - requested : requested - i;
             if (distance <= nearest) {
                 best = i;
@@ -79,8 +74,7 @@ struct PanelReading {
         for (int attempt = 0; attempt < 2; ++attempt) {
             if (!lcdCache) {
                 HANDLE handle = openLcd();
-                if (handle == INVALID_HANDLE_VALUE)
-                    return false;
+                if (handle == INVALID_HANDLE_VALUE) return false;
                 lcdCache = handle;
             }
             DWORD bytes = 0;
@@ -95,8 +89,7 @@ struct PanelReading {
                 state.ucDisplayPolicy = ac ? DISPLAYPOLICY_AC : DISPLAYPOLICY_DC;
             }
             value = state.ucDisplayPolicy == DISPLAYPOLICY_AC ? state.ucACBrightness : state.ucDCBrightness;
-            if (value <= 100)
-                return true;
+            if (value <= 100) return true;
             releaseLcd();
             return false;
         }
@@ -106,8 +99,7 @@ struct PanelReading {
     int write(int requested) {
         panelLevels.query(lcdCache);
         int target = panelLevels.target(value, requested);
-        if (target < 0)
-            return -1;
+        if (target < 0) return -1;
         if (state.ucDisplayPolicy == DISPLAYPOLICY_AC)
             state.ucACBrightness = BYTE(target);
         else
@@ -123,7 +115,6 @@ struct PanelReading {
 
 int panel(int target = -1) {
     PanelReading current;
-    if (!current.read())
-        return -1;
+    if (!current.read()) return -1;
     return target >= 0 && target <= 100 ? current.write(target) : current.value;
 }

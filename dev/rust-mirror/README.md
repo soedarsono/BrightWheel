@@ -39,6 +39,8 @@ The simulated display test covers delayed reads and writes, a failed write follo
 
 ## Build and try it
 
+The [combined Windows checks](../README.md#automated-checks) run both implementations. To work only on Rust, follow the steps below.
+
 On Windows 11 x64, install rustup and the [MinGW-w64 tools used by the C++ build](../README.md#build-and-test). Keep this folder inside `dev` so Cargo can find the shared resources. From `dev/rust-mirror`, run in PowerShell:
 
 ```powershell

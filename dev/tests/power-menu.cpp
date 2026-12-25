@@ -53,11 +53,11 @@ static void CALLBACK inject(HWND h, UINT, UINT_PTR timer, DWORD) {
             if (liteActive)
                 GetWindowRect(menu, &row);
             else
-                GetMenuItemRect(nullptr, trackedMenu, 0, &row);
+                GetMenuItemRect(nullptr, session.native, 0, &row);
             pointer = {(row.left + row.right) / 2, (row.top + row.bottom) / 2};
             return;
         }
-        pointer = {(trayBounds.left + trayBounds.right) / 2, (trayBounds.top + trayBounds.bottom) / 2};
+        pointer = {(session.anchor.left + session.anchor.right) / 2, (session.anchor.top + session.anchor.bottom) / 2};
         if (GetTickCount64() - opened < 10500)
             return;
         PostMessageW(menu, WM_KEYDOWN, VK_ESCAPE, 0);
@@ -102,8 +102,8 @@ bool hoverTimers() {
     RECT icon = {100, 100, 130, 130};
     POINT away = {0, 0};
     for (MenuPage page : {MenuPage::Settings, MenuPage::Sleep, MenuPage::More}) {
-        powerPage = page != MenuPage::Settings;
-        outsideSince = 0;
+        session.powerPage = page != MenuPage::Settings;
+        session.outsideSince = 0;
         constexpr ULONGLONG limit = 5000;
         if (menuExpired(away, icon, false, 100) || menuExpired({115, 98}, icon, false, 100 + limit) ||
             menuExpired(away, icon, true, 30000) || menuExpired(away, icon, false, 40000) ||
@@ -111,7 +111,7 @@ bool hoverTimers() {
             !menuExpired(away, icon, false, 40000 + limit))
             return false;
     }
-    outsideSince = 0;
+    session.outsideSince = 0;
     return true;
 }
 // Exercise the menu loop on a private desktop without changing power or brightness.
@@ -144,7 +144,7 @@ int main() {
     if (!prepareChoices(MenuPage::More) || rowArena.used != 3 || rowArena.slots[0].id != MenuId::restart ||
         rowArena.slots[1].id != MenuId::shutDown || rowArena.slots[2].id != MenuId::sleep)
         return 9;
-    powerPage = true;
+    session.powerPage = true;
     LitePopup probe = {};
     probe.hot = 2;
     probe.key(VK_RIGHT);
@@ -154,8 +154,8 @@ int main() {
     if (!probe.done || probe.result != 50)
         return 11;
     rowArena.reset();
-    powerPage = false;
-    keyboardMenu = false;
+    session.powerPage = false;
+    session.keyboard = false;
     HMENU settingsMenu = build(MenuPage::Settings);
     wchar_t label[40] = {};
     GetMenuStringW(settingsMenu, 22, label, 40, MF_BYCOMMAND);
@@ -180,7 +180,7 @@ int main() {
         KillTimer(owner, 78);
         printf("%s: %llu ms\n", c.name, elapsed);
         fflush(stdout);
-        if (elapsed < c.minMs || elapsed > c.maxMs || trackedMenu || menuUp || liteActive ||
+        if (elapsed < c.minMs || elapsed > c.maxMs || session.native || menuUp || liteActive ||
             rowArena.used)
             return 3;
     }

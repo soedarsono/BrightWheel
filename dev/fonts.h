@@ -12,8 +12,7 @@ struct LabelFont {
         height = 0;
     }
     HFONT forDpi(int size, int scale) {
-        if (h && dpi == scale)
-            return h;
+        if (h && dpi == scale) return h;
         reset();
         dpi = scale;
         h = CreateFontW(-MulDiv(size, dpi, 96), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
@@ -39,8 +38,7 @@ struct LabelFont {
 LabelFont labelFont, menuFont;
 void prepareFonts() {
     auto dc = GetDC(meter);
-    if (!dc)
-        return;
+    if (!dc) return;
     auto dpi = GetDpiForWindow(meter);
     labelFont.prepare(dc, 12, dpi);
     menuFont.prepare(dc, 13, dpi);

@@ -87,8 +87,32 @@ static BOOL WINAPI writeFilter(MAGCOLOREFFECT* in) {
     screen = *in;
     return TRUE;
 }
+static bool checkBoundaries() {
+    Scroll s;
+    bool ok = s.apply(-120, 100, 5) == 0;
+    ok &= s.apply(-120, 200, 0) == 0 && s.apply(-120, 500, 0) == 0;
+    ok &= s.apply(-120, 699, 0) == 0 && s.apply(-120, 700, 0) == showPower;
+    ok &= s.apply(-45, 900, 0) == 0 && s.apply(-45, 1150, 0) == showPower;
+    ok &= s.apply(-120, 2400, 0) == 0 && s.apply(-120, 3600, 0) == 0;
+    ok &= tier(0) == 0 && tier(1) == 1 && tier(33) == 1 && tier(34) == 2 && tier(66) == 2 &&
+          tier(67) == 3 && tier(100) == 3;
+    ok &= brightnessPercent(20, 70, 120) == 50 && brightnessUnits(20, 120, 50) == 70;
+    ok &= brightnessPercent(0, 0, 0) == -1 && brightnessPercent(10, 9, 20) == -1;
+    ok &= brightnessPercent(1, 0xffffffff, 0xffffffff) == 100;
+    ok &= brightnessUnits(1, 0xffffffff, 100) == 0xffffffff;
+    ok &= brightnessUnits(5, 25, 0) == 5 && brightnessUnits(5, 25, 100) == 25;
+    ok &= strength(269) == 1000 && strength(270) == 1000 && strength(330) == 500 &&
+          strength(360) == 250 && strength(389) == 8 && strength(390) == 0 &&
+          strength(420) == -1000 && strength(540) == 0 && strength(1050) == 0 &&
+          strength(1095) == 500 && strength(1140) == 1000;
+    for (int i = 0; i < 1440; i++)
+        ok &= (strength(i) - strength((i + 1) % 1440) >= -34 &&
+               strength(i) - strength((i + 1) % 1440) <= 34);
+    return ok;
+}
 int main() {
     initializeDefaults();
+    if (!checkBoundaries()) return 61;
     PanelLevels levels = {};
     capabilityFailures = 1;
     levels.query(nullptr);
@@ -195,13 +219,22 @@ int main() {
     RECT anchor = {10, 10, 30, 30};
     POINT cursor = {20, 20};
     explorerRect = anchor;
-    nextAnchorCheck = 1000;
+    session.nextAnchorCheck = 1000;
     if (menuExpired(cursor, anchor, false, 1000))
         return 55;
     OffsetRect(&explorerRect, 30, 0);
     if (menuExpired(cursor, anchor, false, 1999) || !menuExpired(cursor, anchor, false, 2000))
         return 56;
-    nextAnchorCheck = 0;
+    session.nextAnchorCheck = 0;
+    // Explorer restarts during a menu. Its old icon rectangle and scroll are invalid.
+    LitePopup view = {};
+    liteActive = &view;
+    taskbar = WM_APP + 70;
+    session.wheel = 120;
+    proc(owner, taskbar, 0, 0);
+    liteActive = nullptr;
+    KillTimer(owner, trayRetryTimer);
+    if (!view.done || session.wheel || active) return 62;
     physical = 30;
     update(30);
     // Timer setup can fail transiently. The next ordinary LCD tick must retry.

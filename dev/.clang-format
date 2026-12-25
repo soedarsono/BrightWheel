@@ -2,5 +2,7 @@ BasedOnStyle: LLVM
 IndentWidth: 4
 ColumnLimit: 106
 SortIncludes: Never
-AllowShortFunctionsOnASingleLine: Inline
+AllowShortFunctionsOnASingleLine: All
+AllowShortIfStatementsOnASingleLine: WithoutElse
+AllowShortCaseLabelsOnASingleLine: true
 PointerAlignment: Left

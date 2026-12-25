@@ -7,8 +7,7 @@ template <class T, size_t N> struct Arena {
     T slots[N];
     size_t used = 0;
     T* take(size_t count = 1) {
-        if (!count || count > N - used)
-            return nullptr;
+        if (!count || count > N - used) return nullptr;
         T* result = slots + used;
         used += count;
         return result;

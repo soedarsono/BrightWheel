@@ -9,9 +9,7 @@ struct LitePopup {
     int pickerOrigin = -1;
     bool done = false;
     int units(int n) const { return MulDiv(n, dpi, 96); }
-    int count() const {
-        return picker ? displayChoiceCount() : int(rowArena.used);
-    }
+    int count() const { return picker ? displayChoiceCount() : int(rowArena.used); }
     Choice choice(int i) const { return picker ? displayChoice(i) : rowArena.slots[i]; }
     int flags(int i) const { return int(choice(i).state); }
     int rowHeight(int i) const { return units(flags(i) & MF_SEPARATOR ? 8 : 23); }
@@ -21,13 +19,11 @@ struct LitePopup {
     int rowAt(POINT pt) const {
         RECT bounds;
         GetClientRect(h, &bounds);
-        if (!PtInRect(&bounds, pt))
-            return -1;
+        if (!PtInRect(&bounds, pt)) return -1;
         int y = units(4) - scrollTop;
         for (int i = 0; i < count(); ++i) {
             int next = y + rowHeight(i);
-            if (pt.y >= y && pt.y < next)
-                return allowed(i) ? i : -1;
+            if (pt.y >= y && pt.y < next) return allowed(i) ? i : -1;
             y = next;
         }
         return -1;
@@ -39,8 +35,7 @@ struct LitePopup {
         return y;
     }
     void setHot(int i) {
-        if (hot == i)
-            return;
+        if (hot == i) return;
         const int oldHot = hot, oldScroll = scrollTop;
         hot = i;
         if (hot >= 0) {
@@ -60,11 +55,9 @@ struct LitePopup {
         }
     }
     void invalidateRow(int row) {
-        if (row < 0 || row >= count())
-            return;
+        if (row < 0 || row >= count()) return;
         RECT rect;
-        if (!GetClientRect(h, &rect))
-            return;
+        if (!GetClientRect(h, &rect)) return;
         rect.top = rowTop(row) - scrollTop;
         rect.bottom = rect.top + rowHeight(row);
         InvalidateRect(h, &rect, FALSE);
@@ -76,7 +69,7 @@ struct LitePopup {
             return;
         }
         RECT work = mi.rcWork;
-        int width = units(powerPage ? 130 : picker ? 264 : 202), height = units(8);
+        int width = units(session.powerPage ? 130 : picker ? 264 : 202), height = units(8);
         for (int i = 0; i < count(); ++i)
             height += rowHeight(i);
         height = clamp(height, 1, work.bottom - work.top);
@@ -92,8 +85,7 @@ struct LitePopup {
         InvalidateRect(h, nullptr, FALSE);
     }
     void activate(int i) {
-        if (!allowed(i))
-            return;
+        if (!allowed(i)) return;
         const UINT command = choice(i).id;
         if (command == MenuId::displayPicker || (picker && !i)) {
             picker = command == MenuId::displayPicker;
@@ -110,8 +102,7 @@ struct LitePopup {
         }
     }
     void key(int vk) {
-        keyboardMenu = GetCursorPos(&keyboardPointer) != 0;
-        outsideSince = 0;
+        session.keyboardInput();
         switch (vk) {
         case VK_ESCAPE:
         case VK_LEFT:
@@ -122,9 +113,7 @@ struct LitePopup {
                 done = true;
             break;
         case VK_RETURN:
-        case VK_SPACE:
-            activate(hot);
-            break;
+        case VK_SPACE: activate(hot); break;
         case VK_RIGHT:
             if (!picker && allowed(hot) && choice(hot).id == MenuId::displayPicker)
                 activate(hot);
@@ -164,8 +153,7 @@ struct LitePopup {
         int y = units(4) - scrollTop;
         for (int i = 0; i < count(); ++i) {
             int bottom = y + rowHeight(i);
-            if (y >= ps.rcPaint.bottom)
-                break;
+            if (y >= ps.rcPaint.bottom) break;
             if (bottom <= ps.rcPaint.top) {
                 y = bottom;
                 continue;
@@ -201,13 +189,10 @@ void liteRefresh() {
 }
 LRESULT CALLBACK liteProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     // These borderless windows paint every client pixel and have no title bar.
-    if (msg == WM_NCPAINT)
-        return 0;
-    if (msg == WM_NCACTIVATE || msg == WM_ERASEBKGND)
-        return TRUE;
+    if (msg == WM_NCPAINT) return 0;
+    if (msg == WM_NCACTIVATE || msg == WM_ERASEBKGND) return TRUE;
     auto p = liteActive;
-    if (!p || p->h != h)
-        return DefWindowProcW(h, msg, wp, lp);
+    if (!p || p->h != h) return DefWindowProcW(h, msg, wp, lp);
     POINT pt = {short(LOWORD(lp)), short(HIWORD(lp))};
     msg = wheelMessage(msg, lp);
     switch (msg) {
@@ -215,7 +200,7 @@ LRESULT CALLBACK liteProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         p->watch();
         return 0;
     case WM_MOUSEMOVE:
-        if (!keyboardMenu)
+        if (!session.keyboard)
             p->setHot(p->rowAt(pt));
         return 0;
     case WM_LBUTTONDOWN: {
@@ -243,7 +228,7 @@ LRESULT CALLBACK liteProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         int delta = GET_WHEEL_DELTA_WPARAM(wp);
         POINT at = {};
         if (msg == WM_MOUSEWHEEL && GetCursorPos(&at) && PtInRect(&p->icon, at))
-            resumeWheel = delta;
+            session.wheel = delta;
         p->done = true;
         // A synchronous wheel message can run inside GetMessage. Wake the menu loop.
         if (InSendMessage())
@@ -270,8 +255,7 @@ void initLite(RECT anchor) {
     wc.lpfnWndProc = liteProc;
     wc.lpszClassName = L"BrightWheelLiteMenu";
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
-        return;
+    if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return;
     if (!liteWindow)
         liteWindow =
             CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"BrightWheel settings", WS_POPUP,
@@ -308,7 +292,7 @@ int liteTrack(RECT anchor, MenuPage page = MenuPage::Settings) {
             view.done = true;
             view.result = -1;
         }
-        if (keyboardMenu && page == MenuPage::Settings)
+        if (session.keyboard && page == MenuPage::Settings)
             view.key(VK_HOME);
     }
     MSG msg;

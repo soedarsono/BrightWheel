@@ -14,26 +14,18 @@ MAGCOLOREFFECT neutral() {
 bool equalColor(const MAGCOLOREFFECT& a, const MAGCOLOREFFECT& b) {
     for (unsigned row = 0; row < 5; ++row)
         for (unsigned col = 0; col < 5; ++col)
-            if (a.transform[row][col] != b.transform[row][col])
-                return false;
+            if (a.transform[row][col] != b.transform[row][col]) return false;
     return true;
 }
 // 0 is neutral. Positive values warm the evening, negative values cool the morning.
 int strength(int m) {
-    if (m < 270)
-        return 1000;
-    if (m < 390)
-        return (390 - m) * 1000 / 120;
-    if (m < 420)
-        return -(m - 390) * 1000 / 30;
-    if (m < 480)
-        return -1000;
-    if (m < 540)
-        return -(540 - m) * 1000 / 60;
-    if (m < 1050)
-        return 0;
-    if (m < 1140)
-        return (m - 1050) * 1000 / 90;
+    if (m < 270) return 1000;
+    if (m < 390) return (390 - m) * 1000 / 120;
+    if (m < 420) return -(m - 390) * 1000 / 30;
+    if (m < 480) return -1000;
+    if (m < 540) return -(540 - m) * 1000 / 60;
+    if (m < 1050) return 0;
+    if (m < 1140) return (m - 1050) * 1000 / 90;
     return 1000;
 }
 MAGCOLOREFFECT tint(int k) {
@@ -78,8 +70,7 @@ bool releaseColorApi() {
     return true;
 }
 bool startColor() {
-    if (initialized)
-        return true;
+    if (initialized) return true;
     if (colorApi.module) {
         initialized = colorApi.start() != FALSE;
         return initialized;
@@ -88,17 +79,14 @@ bool startColor() {
     if (!user32Disabled) {
         auto state = User32Color::open(colorApi);
         initialized = state != User32Color::Open::Unavailable;
-        if (state == User32Color::Open::Ready)
-            return true;
+        if (state == User32Color::Open::Ready) return true;
         user32Disabled = true;
-        if (initialized && !releaseColorApi())
-            return false;
+        if (initialized && !releaseColorApi()) return false;
     }
 #endif
     ColorApi api = {};
     api.module = LoadLibraryExW(L"Magnification.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!api.module)
-        return false;
+    if (!api.module) return false;
     api.start = systemProc<decltype(api.start)>(api.module, "MagInitialize");
     api.stop = systemProc<decltype(api.stop)>(api.module, "MagUninitialize");
     api.read = systemProc<decltype(api.read)>(api.module, "MagGetFullscreenColorEffect");
@@ -129,37 +117,27 @@ bool recognizeTint(const MAGCOLOREFFECT& current) {
 }
 ColorResult applyTint(int k) {
     MAGCOLOREFFECT current = {};
-    if (!colorApi.read(&current))
-        return ColorResult::Failed;
-    if (!recognizeTint(current))
-        return ColorResult::Occupied;
-    if (confirmedTint == k)
-        return ColorResult::Applied;
+    if (!colorApi.read(&current)) return ColorResult::Failed;
+    if (!recognizeTint(current)) return ColorResult::Occupied;
+    if (confirmedTint == k) return ColorResult::Applied;
     auto wanted = tint(k);
-    if (!colorApi.write(&wanted))
-        return ColorResult::Failed;
+    if (!colorApi.write(&wanted)) return ColorResult::Failed;
     pendingTint = k;
-    if (!colorApi.read(&current))
-        return ColorResult::Failed;
-    if (!recognizeTint(current))
-        return ColorResult::Occupied;
+    if (!colorApi.read(&current)) return ColorResult::Failed;
+    if (!recognizeTint(current)) return ColorResult::Occupied;
     return confirmedTint == k ? ColorResult::Applied : ColorResult::Failed;
 }
 bool setColor(int k) {
-    if (closePending && !releaseColorApi())
-        return false;
-    if (!k && !confirmedTint && !pendingTint)
-        return true;
-    if (!startColor())
-        return false;
+    if (closePending && !releaseColorApi()) return false;
+    if (!k && !confirmedTint && !pendingTint) return true;
+    if (!startColor()) return false;
     auto result = applyTint(k);
 #ifndef BW_STANDARD_COLOR
     if (result == ColorResult::Failed && !colorApi.module) {
         // One handoff per process. Read again through Magnification before
         // deciding whether any retry is safe, including when disabling Flux.
         user32Disabled = true;
-        if (!releaseColorApi() || !startColor())
-            return false;
+        if (!releaseColorApi() || !startColor()) return false;
         result = applyTint(k);
     }
 #endif
@@ -172,9 +150,7 @@ void endColor() {
     if (!releaseColorApi())
         releaseColorApi();
 }
-int minuteOfDay(const SYSTEMTIME& t) {
-    return 60 * t.wHour + t.wMinute;
-}
+int minuteOfDay(const SYSTEMTIME& t) { return 60 * t.wHour + t.wMinute; }
 int minuteNow() {
     SYSTEMTIME now;
     GetLocalTime(&now);
@@ -182,16 +158,12 @@ int minuteNow() {
 }
 // At 06:30 a single neutral minute separates warm and cool. Keep an
 // existing session through that minute. A cold start still loads nothing.
-bool keepSession(bool enabled, int minute) {
-    return enabled && minute == 390;
-}
+bool keepSession(bool enabled, int minute) { return enabled && minute == 390; }
 bool applyScheduledColor(int k, bool retain = false) {
     // Restarting the session on each paused retry faults in extra private pages.
     // Keep it until neutral, including while restoration still needs a retry.
-    if (!setColor(k))
-        return false;
-    if (!k && !retain)
-        return releaseColorApi();
+    if (!setColor(k)) return false;
+    if (!k && !retain) return releaseColorApi();
     return true;
 }
 constexpr UINT fluxTimer = 5;
@@ -209,8 +181,7 @@ void schedule() {
         fluxTimerFailed = !SetTimer(owner, fluxTimer, 60000, nullptr);
         return;
     }
-    if (!flux)
-        return;
+    if (!flux) return;
     int delay = 1;
     while (delay < 30 && strength((m + delay) % 1440) == k)
         ++delay;

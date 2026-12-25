@@ -18,9 +18,9 @@ For the Rust equivalents, see the [mirror guide](rust-mirror/).
 ## Before submitting a change
 
 - Build from a clean copy. Keep machine-specific paths, local build outputs, generated libraries, logs and screenshots containing personal information out of commits.
-- Run the documented hardware self-test where supported. Record the Windows version, display type and any tests skipped. Never automate actual sleep, restart or shutdown for a smoke test.
+- Run [the automated checks](README.md#automated-checks), then run the documented hardware self-test where supported. Record the Windows version, display type and any tests skipped. Never automate actual sleep, restart or shutdown for a smoke test.
 - Check mouse wheel and high-resolution touchpad input, all four icon tiers, popup dismissal, and the 0% gesture. Cancel the power menu without executing an action.
-- Check Flux on and off, color restoration on **Turn OFF BrightWheel**, and that changes do not override a pre-existing accessibility filter. For schedule edits, update the boundary assertions in the self-test and the [Flux table](../README.md#flux-mode) together.
+- Check Flux on and off, color restoration on **Turn OFF BrightWheel**, and that changes do not override a pre-existing accessibility filter. For schedule edits, update the boundary assertions in [tray-state.cpp](tests/tray-state.cpp) and the [Flux table](../README.md#flux-mode) together.
 - Compare startup time, response to the first scroll after idle, and memory during use and after 30 seconds idle. Report private committed bytes separately from resident bytes. Preserve responsiveness and avoid recurring idle work.
 
 ## License

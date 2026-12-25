@@ -448,6 +448,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize
     }
     if h == u.owner {
         if msg == u.shell_msg && msg != 0 {
+            cancel_menu();
             leave();
             add_tray();
             return 0;
@@ -480,7 +481,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize
                         }
                     }
                 }
-                timer::TRAY_RETRY => add_tray(),
+                timer::TRAY_RETRY if !u.added => add_tray(),
                 timer::TOPOLOGY if !u.menu => {
                     KillTimer(h, timer::TOPOLOGY);
                     leave();
@@ -532,6 +533,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize
                         }
                     }
                 }
+                if wp == PBT_APMSUSPEND as usize {
+                    cancel_menu();
+                }
                 if wp == PBT_APMSUSPEND as usize || wp == PBT_APMRESUMEAUTOMATIC as usize {
                     DISPLAYS.with_borrow_mut(|d| d.release_panel());
                 }
@@ -542,15 +546,14 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize
             }
             WM_TIMECHANGE => flux::schedule(),
             WM_DISPLAYCHANGE => {
+                cancel_menu();
                 leave();
                 DISPLAYS.with_borrow_mut(|d| d.release_panel());
                 SetTimer(h, timer::TOPOLOGY, 900, None);
             }
             WM_CLOSE | WM_ENDSESSION => {
                 if msg == WM_CLOSE || wp != 0 {
-                    if u.menu {
-                        EndMenu();
-                    }
+                    cancel_menu();
                     flux::apply(0);
                     PostQuitMessage(0)
                 }

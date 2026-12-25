@@ -38,8 +38,7 @@ struct DisplayList {
         std::swap(capacity, other.capacity);
     }
     bool grow() {
-        if (count < capacity)
-            return true;
+        if (count < capacity) return true;
         if (!count) {
             entries = displayArena.take(inlineDisplays);
             if (entries) {
@@ -47,16 +46,14 @@ struct DisplayList {
                 return true;
             }
         }
-        if (capacity > SIZE_MAX / (2 * sizeof(ExternalDisplay)))
-            return false;
+        if (capacity > SIZE_MAX / (2 * sizeof(ExternalDisplay))) return false;
         size_t next = capacity ? capacity * 2 : 2;
         auto heap = GetProcessHeap();
         bool fromArena = entries == displayArena.slots;
         auto* a = static_cast<ExternalDisplay*>(
             entries && !fromArena ? HeapReAlloc(heap, 0, entries, next * sizeof(ExternalDisplay))
                                   : HeapAlloc(heap, 0, next * sizeof(ExternalDisplay)));
-        if (!a)
-            return false;
+        if (!a) return false;
         if (fromArena) {
             for (size_t i = 0; i < count; ++i)
                 a[i] = entries[i];
@@ -101,8 +98,7 @@ void displayListChanged();
 void verifiedPowerMenu();
 
 int brightnessPercent(DWORD minimum, DWORD current, DWORD maximum) {
-    if (maximum <= minimum || current < minimum || current > maximum)
-        return -1;
+    if (maximum <= minimum || current < minimum || current > maximum) return -1;
     const auto range = static_cast<unsigned long long>(maximum) - minimum;
     return int(((current - minimum) * 100ULL + range / 2) / range);
 }
@@ -114,8 +110,7 @@ DWORD brightnessUnits(DWORD minimum, DWORD maximum, int percent) {
 
 bool loadMonitorApi(MonitorApi& api) {
     api.module = LoadLibraryExW(L"Dxva2.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!api.module)
-        return false;
+    if (!api.module) return false;
     api.count = systemProc<decltype(api.count)>(api.module, "GetNumberOfPhysicalMonitorsFromHMONITOR");
     api.enumerate = systemProc<decltype(api.enumerate)>(api.module, "GetPhysicalMonitorsFromHMONITOR");
     api.read = systemProc<decltype(api.read)>(api.module, "GetMonitorBrightness");
@@ -132,8 +127,7 @@ BOOL CALLBACK collectDisplays(HMONITOR monitor, HDC, LPRECT, LPARAM) {
         return TRUE;
     ScanBatch storage(count);
     auto* monitors = storage.items;
-    if (!monitors || !api.enumerate(monitor, count, monitors))
-        return TRUE;
+    if (!monitors || !api.enumerate(monitor, count, monitors)) return TRUE;
     for (DWORD i = 0; i < count; i++) {
         const auto& physical = monitors[i];
         DWORD low = 0, high = 0, value = 0;
@@ -203,9 +197,7 @@ void releaseDisplays() {
 // A disconnected selected external display must never redirect a wheel
 // gesture to the laptop or a different screen. Preserve its key until the
 // display returns or the user explicitly selects another target.
-bool usingInternalPanel() {
-    return selectedExternal < 0 && internalAvailable && !previousKey[0];
-}
+bool usingInternalPanel() { return selectedExternal < 0 && internalAvailable && !previousKey[0]; }
 void cancelPowerCheck() {
     checkingPower = false;
 }
@@ -249,11 +241,14 @@ void clearRecovery() {
     }
     retries = 0;
 }
-void selectDisplay(int index) {
+void cancelDisplayRequests() {
     if (!discoveryPending)
         monitorWorker.cancel();
     displayWritePending = displayReadPending = checkingPower = false;
     cancelDisplaySteps();
+}
+void selectDisplay(int index) {
+    cancelDisplayRequests();
     selectedExternal = index;
     previousKey[0] = 0;
     clearRecovery();
@@ -290,9 +285,7 @@ void discoverDisplays(bool synchronous = false) {
     internalAvailable = panel() >= 0;
     if (selectedExternal >= 0)
         Text(previousKey).append(externalDisplays[selectedExternal].key);
-    monitorWorker.cancel();
-    displayWritePending = displayReadPending = checkingPower = false;
-    cancelDisplaySteps();
+    cancelDisplayRequests();
     scanning.swapWith(currentDisplays);
     selectedExternal = -1;
     discoveryPending = true;
@@ -306,8 +299,7 @@ void discoverDisplays(bool synchronous = false) {
         update(-1);
 }
 void retryDisplays() {
-    if (!retryScheduled)
-        return;
+    if (!retryScheduled) return;
     KillTimer(owner, displayRetryTimer);
     retryScheduled = false;
     discoverDisplays();
@@ -323,8 +315,7 @@ void topologyChanged() {
 }
 
 int cachedLevel() {
-    if (selectedExternal < 0)
-        return usingInternalPanel() ? panel() : -1;
+    if (selectedExternal < 0) return usingInternalPanel() ? panel() : -1;
     const auto& d = externalDisplays[selectedExternal];
     return brightnessPercent(d.minimum, d.lastValue, d.maximum);
 }
@@ -348,11 +339,9 @@ int readPanel() {
     }
     auto& d = externalDisplays[selectedExternal];
     if (testing) {
-        if (!monitorApi.read(d.handle, &d.minimum, &d.lastValue, &d.maximum))
-            return -1;
+        if (!monitorApi.read(d.handle, &d.minimum, &d.lastValue, &d.maximum)) return -1;
     } else if (!displayWritePending && !displayReadPending && !retryScheduled) {
-        if (!submitRequest(MonitorWorker::Read, 0))
-            return -1;
+        if (!submitRequest(MonitorWorker::Read, 0)) return -1;
     }
     return retryScheduled ? -1 : cachedLevel();
 }
@@ -369,38 +358,32 @@ DWORD targetUnits(const ExternalDisplay& d, int percent) {
     return raw;
 }
 int writePanelValue(int percent) {
-    if (selectedExternal < 0)
-        return usingInternalPanel() ? panel(percent) : -1;
+    if (selectedExternal < 0) return usingInternalPanel() ? panel(percent) : -1;
     auto& d = externalDisplays[selectedExternal];
     DWORD raw = targetUnits(d, percent);
     cancelPowerCheck();
     cancelDisplaySteps();
     if (testing) {
-        if (!monitorApi.write(d.handle, raw))
-            return -1;
+        if (!monitorApi.write(d.handle, raw)) return -1;
     } else if (!submitRequest(MonitorWorker::Write, raw))
         return -1;
     d.lastValue = raw;
     return cachedLevel();
 }
 bool needsLastStep() {
-    if (selectedExternal < 0)
-        return false;
+    if (selectedExternal < 0) return false;
     const auto& d = externalDisplays[selectedExternal];
     return d.lastValue != d.minimum;
 }
 bool powerMenuReady() {
-    if (selectedExternal < 0)
-        return readPanel() == 0;
-    if (displayWritePending || checkingPower || needsLastStep())
-        return false;
+    if (selectedExternal < 0) return readPanel() == 0;
+    if (displayWritePending || checkingPower || needsLastStep()) return false;
     checkingPower = displayReadPending || submitRequest(MonitorWorker::Read, 0);
     return false;
 }
 void finishDisplayWrite() {
     MonitorWorker::Job result;
-    if (!monitorWorker.take(result))
-        return;
+    if (!monitorWorker.take(result)) return;
     if (result.task == MonitorWorker::Scan) {
         acceptScan();
         if (rescanRequested) {
@@ -417,8 +400,7 @@ void finishDisplayWrite() {
         displayListChanged();
         return;
     }
-    if (selectedExternal < 0)
-        return;
+    if (selectedExternal < 0) return;
     bool verify = checkingPower && result.task == MonitorWorker::Read;
     const bool expired = GetTickCount64() - pendingSteps.last > PendingSteps::lifetimeMs;
     const PendingSteps steps = expired ? PendingSteps{} : pendingSteps;
@@ -453,8 +435,7 @@ DWORD displayRaw(int percent) {
 int representableTarget(int requested, int current) {
     if (selectedExternal < 0) {
         HANDLE f = openLcd();
-        if (f == INVALID_HANDLE_VALUE)
-            return -1;
+        if (f == INVALID_HANDLE_VALUE) return -1;
         panelLevels.query(f);
         CloseHandle(f);
         return panelLevels.target(current, requested);
@@ -465,8 +446,7 @@ int representableTarget(int requested, int current) {
 bool restoreDiagnosticLevel(DWORD raw, int original) {
     if (readPanel() != original || displayRaw(original) != raw) {
         if (selectedExternal < 0) {
-            if (panel(original) != original)
-                return false;
+            if (panel(original) != original) return false;
         } else if (!monitorApi.write(externalDisplays[selectedExternal].handle, raw))
             return false;
     }

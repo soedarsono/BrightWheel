@@ -251,7 +251,7 @@ unsafe fn populate_picker(sub: HMENU) {
     });
 }
 pub(super) unsafe fn open_picker(sub: HMENU) {
-    if sub.is_null() || sub != PICKER.get() {
+    if sub.is_null() || sub != MENU.get().picker {
         return;
     }
     if DISPLAYS.with_borrow(|d| !d.known && !d.scanning) {
@@ -260,7 +260,7 @@ pub(super) unsafe fn open_picker(sub: HMENU) {
     }
 }
 pub(super) unsafe fn refresh_picker() {
-    let sub = PICKER.get();
+    let sub = MENU.get().picker;
     if !sub.is_null() {
         populate_picker(sub);
     }
@@ -339,12 +339,25 @@ pub(super) unsafe fn build_menu(page: MenuPage) -> HMENU {
     }
     m
 }
+// TrackPopupMenuEx dispatches messages before it returns. Each callback reads
+// a snapshot, so no borrow crosses a Win32 call that can re-enter the tray.
+#[derive(Default, Clone, Copy)]
+struct MenuSession {
+    picker: HMENU,
+    anchor: Option<RECT>,
+    keyboard_at: Option<POINT>,
+    outside_since: u64,
+    next_anchor_check: u64,
+    wheel: i32,
+}
 thread_local! {
-    static PICKER: Cell<HMENU> = const { Cell::new(null_mut()) };
-    static KEYBOARD_AT: Cell<Option<POINT>> = const { Cell::new(None) };
-    static RESUME_WHEEL: Cell<i32> = const { Cell::new(0) };
-    static OUTSIDE_SINCE: Cell<u64> = const { Cell::new(0) };
-    static TRACKED_MENU: Cell<Option<RECT>> = const { Cell::new(None) };
+    static MENU: Cell<MenuSession> = Cell::new(MenuSession::default());
+}
+pub(super) unsafe fn cancel_menu() {
+    if MENU.get().anchor.is_some() {
+        MENU.set(MenuSession::default());
+        EndMenu();
+    }
 }
 unsafe fn over_menu_at(p: POINT) -> bool {
     let h = WindowFromPoint(p);
@@ -360,15 +373,16 @@ unsafe fn dismiss_wheel(anchor: RECT, point: POINT, message: u32, data: usize) -
     let on_menu = over_menu_at(point);
     let on_icon = !on_menu && PtInRect(&anchor, point) != 0;
     if on_icon && matches!(message, WM_MOUSEWHEEL | WM_POINTERWHEEL) {
-        RESUME_WHEEL.set((data >> 16) as i16 as i32);
+        MENU.set(MenuSession { wheel: (data >> 16) as i16 as i32, ..MENU.get() });
     }
     on_icon || on_menu
 }
 unsafe extern "system" fn tray_wheel(code: i32, msg: usize, data: isize) -> isize {
     if code == HC_ACTION as i32 && matches!(msg as u32, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) {
         let m = &*(data as *const MSLLHOOKSTRUCT);
-        if TRACKED_MENU
+        if MENU
             .get()
+            .anchor
             .is_some_and(|r| dismiss_wheel(r, m.pt, msg as u32, m.mouseData as usize))
         {
             EndMenu();
@@ -378,31 +392,35 @@ unsafe extern "system" fn tray_wheel(code: i32, msg: usize, data: isize) -> isiz
     CallNextHookEx(null_mut(), code, msg, data)
 }
 unsafe extern "system" fn check_menu(_: HWND, _: u32, _: usize, _: u32) {
-    let Some(mut margin) = TRACKED_MENU.get() else {
-        return;
-    };
-    let Some(p) = cursor() else {
-        EndMenu();
-        return;
-    };
-    if let Some(initial) = KEYBOARD_AT.get() {
-        if p.x == initial.x && p.y == initial.y {
+    let mut state = MENU.get();
+    let Some(mut margin) = state.anchor else { return };
+    let now = GetTickCount64();
+    if state.next_anchor_check != 0 && now >= state.next_anchor_check {
+        if area().map(rect_tuple) != Some(rect_tuple(margin)) {
+            cancel_menu();
             return;
         }
-        KEYBOARD_AT.set(None);
+        state.next_anchor_check = now + 1000;
+        MENU.set(state);
     }
-    InflateRect(&mut margin, 5, 5);
-    if over_menu_at(p) || PtInRect(&margin, p) != 0 {
-        OUTSIDE_SINCE.set(0);
+    let Some(p) = cursor() else {
+        cancel_menu();
+        return;
+    };
+    if state.keyboard_at.is_some_and(|q| q.x == p.x && q.y == p.y) {
         return;
     }
-    let now = GetTickCount64();
-    let since = OUTSIDE_SINCE.get();
-    if since == 0 {
-        OUTSIDE_SINCE.set(now);
-    } else if now - since >= 5000 {
-        EndMenu();
+    state.keyboard_at = None;
+    InflateRect(&mut margin, 5, 5);
+    if over_menu_at(p) || PtInRect(&margin, p) != 0 {
+        state.outside_since = 0;
+    } else if state.outside_since == 0 {
+        state.outside_since = now;
+    } else if now - state.outside_since >= 5000 {
+        cancel_menu();
+        return;
     }
+    MENU.set(state);
 }
 unsafe fn consume_gesture(lp: isize) -> bool {
     use windows_sys::Win32::UI::Input::Touch::*;
@@ -415,19 +433,18 @@ unsafe fn consume_gesture(lp: isize) -> bool {
     true
 }
 unsafe extern "system" fn filter_menu_input(code: i32, wp: usize, lp: isize) -> isize {
-    if code == MSGF_MENU as i32 && TRACKED_MENU.get().is_some() {
+    if code == MSGF_MENU as i32 && MENU.get().anchor.is_some() {
         let msg = &*(lp as *const MSG);
         let dismiss = match msg.message {
             WM_KEYDOWN => {
-                OUTSIDE_SINCE.set(0);
-                KEYBOARD_AT.set(cursor());
+                MENU.set(MenuSession { outside_since: 0, keyboard_at: cursor(), ..MENU.get() });
                 false
             }
             WM_RBUTTONDOWN => return 1,
             WM_RBUTTONUP => true,
             WM_GESTURE => consume_gesture(msg.lParam),
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_POINTERWHEEL | WM_POINTERHWHEEL => {
-                if let (Some(anchor), Some(p)) = (TRACKED_MENU.get(), cursor()) {
+                if let (Some(anchor), Some(p)) = (MENU.get().anchor, cursor()) {
                     dismiss_wheel(anchor, p, msg.message, msg.wParam);
                 }
                 true
@@ -446,7 +463,8 @@ pub(super) unsafe fn popup(mut page: MenuPage, keyboard: bool) {
         return;
     }
     let initial = cursor();
-    let Some(r) = area()
+    let anchor = area();
+    let Some(r) = anchor
         .or_else(|| initial.map(|p| RECT { left: p.x, right: p.x + 1, top: p.y, bottom: p.y + 1 }))
     else {
         return;
@@ -455,18 +473,24 @@ pub(super) unsafe fn popup(mut page: MenuPage, keyboard: bool) {
     leave();
     let owner = ui().owner;
     SetForegroundWindow(owner);
+    let mut delta = 0;
     loop {
         let m = build_menu(page);
-        RESUME_WHEEL.set(0);
-        OUTSIDE_SINCE.set(0);
         if m.is_null() {
             break;
         }
-        if page == MenuPage::Settings {
-            PICKER.set(GetSubMenu(m, 2));
+        let timer = SetTimer(owner, timer::MENU, 100, Some(check_menu));
+        if timer == 0 {
+            DestroyMenu(m);
+            break;
         }
-        KEYBOARD_AT.set(if keyboard && page == MenuPage::Settings { initial } else { None });
-        TRACKED_MENU.set(Some(r));
+        MENU.set(MenuSession {
+            anchor: Some(r),
+            picker: if page == MenuPage::Settings { GetSubMenu(m, 2) } else { null_mut() },
+            keyboard_at: if keyboard { initial } else { None },
+            next_anchor_check: anchor.map_or(0, |_| GetTickCount64() + 1000),
+            ..Default::default()
+        });
         let filter = SetWindowsHookExW(
             WH_MSGFILTER,
             Some(filter_menu_input),
@@ -474,7 +498,6 @@ pub(super) unsafe fn popup(mut page: MenuPage, keyboard: bool) {
             GetCurrentThreadId(),
         );
         let wheel = SetWindowsHookExW(WH_MOUSE_LL, Some(tray_wheel), GetModuleHandleW(null()), 0);
-        let timer = SetTimer(owner, timer::MENU, 100, Some(check_menu));
         let item = TrackPopupMenuEx(
             m,
             TPM_RETURNCMD | TPM_CENTERALIGN | TPM_BOTTOMALIGN,
@@ -483,19 +506,18 @@ pub(super) unsafe fn popup(mut page: MenuPage, keyboard: bool) {
             owner,
             null(),
         ) as usize;
-        PICKER.set(null_mut());
-        if timer != 0 {
-            KillTimer(owner, timer::MENU);
-        }
+        let finished = MENU.take();
+        delta = finished.wheel;
+        KillTimer(owner, timer::MENU);
         if !wheel.is_null() {
             UnhookWindowsHookEx(wheel);
         }
-        TRACKED_MENU.set(None);
+
         if !filter.is_null() {
             UnhookWindowsHookEx(filter);
         }
         DestroyMenu(m);
-        if KEYBOARD_AT.get().is_some() && item == 0 && ui().added {
+        if finished.keyboard_at.is_some() && item == 0 && ui().added {
             Shell_NotifyIconW(NIM_SETFOCUS, &icon_data());
         }
         match item {
@@ -546,7 +568,7 @@ pub(super) unsafe fn popup(mut page: MenuPage, keyboard: bool) {
     PostMessageW(owner, WM_NULL, 0, 0);
     edit(|u| u.menu = false);
     idle();
-    let delta = RESUME_WHEEL.replace(0);
+
     if delta != 0 {
         hover();
         if ui().active {

@@ -30,6 +30,19 @@ $env:Path = "C:\msys64\mingw64\bin;$env:Path"
 .\BrightWheel.exe
 ```
 
+### Automated checks
+
+Install [Rust](https://rustup.rs/), then use the same PowerShell window in `dev`.
+
+```powershell
+rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --component rustfmt,clippy
+.\check.ps1
+```
+
+[Windows checks](../.github/workflows/windows.yml) runs this command on pushes and pull requests. It builds both languages, checks Rust formatting and Clippy, verifies C++ imports, and tests adaptive and standard Flux. The suites simulate hardware writes. They cover all 1,440 schedule minutes, Explorer restarting during a menu, and 1,500 native menu lifetimes with stable USER and GDI object counts.
+
+### Hardware checks
+
 **Hardware test.** Exit BrightWheel first. On a compatible laptop, the test briefly changes actual brightness and color, then attempts to restore them. Power actions are disabled during testing.
 
 ```powershell
@@ -38,7 +51,7 @@ $env:Path = "C:\msys64\mingw64\bin;$env:Path"
 
 Exit codes — `0` passed, `4` brightness unavailable, `5` check failed.
 
-Run `.\tests\run.ps1` to exercise the tray, panel, monitor worker, memory allocation, Flux schedule and both menu implementations. The tests simulate hardware writes and disable power actions.
+For a physical DDC/CI check, select the external display and reverse direction at 100%. A +5 step followed by −5 should end at 95% on a continuous panel. Unplug it during a scroll, check that the laptop stays unchanged, then reconnect and verify the selected display. Confirm the original tint returns on exit.
 
 ### Adaptive Flux
 

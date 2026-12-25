@@ -22,9 +22,7 @@ BOOL WINAPI MagSetFullscreenColorEffect(MAGCOLOREFFECT*);
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
 constexpr auto name = L"BrightWheel";
 constexpr auto run = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-constexpr bool validStep(DWORD value) {
-    return value == 1 || value == 2 || value == 5 || value == 10;
-}
+constexpr bool validStep(DWORD value) { return value == 1 || value == 2 || value == 5 || value == 10; }
 constexpr UINT trayMsg = WM_APP + 12;
 constexpr UINT hoverTimer = 1, trayRetryTimer = 2, topologyTimer = 3;
 HWND owner, pad, meter;
@@ -50,9 +48,7 @@ void initializeDefaults() {
 }
 #include "flux.h"
 
-int tier(int b) {
-    return b <= 0 ? 0 : b <= 33 ? 1 : b <= 66 ? 2 : 3;
-}
+int tier(int b) { return b <= 0 ? 0 : b <= 33 ? 1 : b <= 66 ? 2 : 3; }
 // Four precompiled icons, starting with a crescent at zero.
 HICON sun(int t) {
     return (HICON)LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(100 + t), IMAGE_ICON, 32, 32, 0);
@@ -98,8 +94,7 @@ void redrawLabel(bool urgent, ULONGLONG now) {
     if (!urgent && lastLabel && now - lastLabel < labelIntervalMs) {
         if (!meterPending)
             meterPending = SetTimer(owner, meterTimer, USER_TIMER_MINIMUM, nullptr) != 0;
-        if (meterPending)
-            return;
+        if (meterPending) return;
     }
     cancelLabelTimer();
     lastLabel = now;
@@ -112,8 +107,7 @@ void update(int b) {
     const bool changeIcon = added && level >= 0 && tier(level) != lastTier;
     if (active)
         redrawLabel(changeIcon || level <= 0 || level == 100, readTime);
-    if (!changeIcon)
-        return;
+    if (!changeIcon) return;
     // Explorer can block a tier change. Paint the number before calling it.
     if (active)
         UpdateWindow(meter);
@@ -158,8 +152,7 @@ struct Scroll {
         }
         if (delta < 0 && value == 0) {
             last = now;
-            if (dismissed)
-                return 0; // Ignore the tail of the swipe that closed a menu at zero.
+            if (dismissed) return 0; // Ignore the tail of the swipe that closed a menu at zero.
             if (!amount)
                 since = now;
             // Some drivers expose two-finger scroll as fractional wheel messages.
@@ -191,8 +184,7 @@ bool residentBudget(SIZE_T kib) {
 }
 void resumeWork() {
     trimRequested = false;
-    if (!idleBudget)
-        return;
+    if (!idleBudget) return;
     idleBudget = false;
     if (!residentBudget(activeKiB)) {
         // If the active budget was rejected, drop enforcement for this process.
@@ -203,8 +195,7 @@ void resumeWork() {
 }
 void finishIdle() {
     trimRequested = false;
-    if (active || menuUp)
-        return;
+    if (active || menuUp) return;
     if (monitorWorker.busy()) {
         idleLater();
         return;
@@ -230,11 +221,9 @@ struct Bounds {
 Bounds meterShape, menuShape;
 void roundWindow(HWND h, int w, int height, int corner) {
     auto& saved = h == meter ? meterShape : menuShape;
-    if (saved.w == w && saved.h == height && saved.corner == corner)
-        return;
+    if (saved.w == w && saved.h == height && saved.corner == corner) return;
     HRGN region = CreateRoundRectRgn(0, 0, w + 1, height + 1, corner, corner);
-    if (!region)
-        return;
+    if (!region) return;
     if (SetWindowRgn(h, region, FALSE))
         saved = {w, height, corner};
     else
@@ -245,12 +234,10 @@ void showInput(const RECT& r) {
                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 void hover() {
-    if (active || menuUp)
-        return;
+    if (active || menuUp) return;
     resumeWork();
     POINT p = {};
-    if (!GetCursorPos(&p) || !area(box) || !PtInRect(&box, p))
-        return;
+    if (!GetCursorPos(&p) || !area(box) || !PtInRect(&box, p)) return;
     KillTimer(owner, idleTimer);
     active = true;
     scroll = {};
@@ -296,15 +283,11 @@ void paint() {
 bool starts() {
     wchar_t saved[MAX_PATH + 3] = {}, file[MAX_PATH] = {};
     DWORD bytes = sizeof(saved);
-    if (Registry().read(run, name, RRF_RT_REG_SZ, saved, &bytes) != ERROR_SUCCESS)
-        return false;
+    if (Registry().read(run, name, RRF_RT_REG_SZ, saved, &bytes) != ERROR_SUCCESS) return false;
     DWORD length = GetModuleFileNameW(nullptr, file, MAX_PATH);
-    if (!length || length >= MAX_PATH)
-        return false;
-    if (saved[0] != L'"')
-        return lstrcmpiW(saved, file) == 0;
-    if (saved[length + 1] != L'"' || saved[length + 2])
-        return false;
+    if (!length || length >= MAX_PATH) return false;
+    if (saved[0] != L'"') return lstrcmpiW(saved, file) == 0;
+    if (saved[length + 1] != L'"' || saved[length + 2]) return false;
     saved[length + 1] = 0;
     return lstrcmpiW(saved + 1, file) == 0;
 }
@@ -342,27 +325,23 @@ void releaseUnusedHeapPages() {
 constexpr UINT lcdSyncTimer = 12;
 constexpr UINT lcdSyncMs = 3000;
 void checkLcd() {
-    if (!usingInternalPanel() || menuUp || GetTickCount64() - scroll.last < 500)
-        return;
+    if (!usingInternalPanel() || menuUp || GetTickCount64() - scroll.last < 500) return;
     int b = panel();
     // An earlier NIM_MODIFY may have failed even if the LCD value is unchanged.
     const bool iconStale = b >= 0 && added && tier(b) != lastTier;
-    if (b < 0 || (b == level && !iconStale))
-        return;
+    if (b < 0 || (b == level && !iconStale)) return;
     if (iconStale)
         resumeWork();
     update(b);
 }
 void scrollBrightness(int delta) {
     POINT p = {};
-    if (!testing && (!GetCursorPos(&p) || !PtInRect(&box, p)))
-        return;
+    if (!testing && (!GetCursorPos(&p) || !PtInRect(&box, p))) return;
     if (delta > 0)
         cancelPowerCheck();
     if (displayReadPending || displayWritePending || discoveryPending)
         finishDisplayWrite();
-    if (!active)
-        return;
+    if (!active) return;
 
     // Hardware keys can change brightness after hover. Read once on the first
     // step and reuse its policy if this same event needs to write to the LCD.
@@ -381,8 +360,7 @@ void scrollBrightness(int delta) {
         update(readPanel());
         current = level;
     }
-    if (current < 0)
-        return;
+    if (current < 0) return;
     if (displayReadPending) {
         int change = scroll.ticks(delta, now) * step;
         if (change)
@@ -467,17 +445,13 @@ void handleTimer(UINT_PTR timer) {
         if (!menuUp)
             retryDisplays();
         break;
-    case fluxTimer:
-        schedule();
-        break;
+    case fluxTimer: schedule(); break;
     }
 }
 LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     // The popup has no nonclient decorations. Its paint handler fills the client.
-    if (msg == WM_NCPAINT)
-        return 0;
-    if (msg == WM_NCACTIVATE || msg == WM_ERASEBKGND)
-        return TRUE;
+    if (msg == WM_NCPAINT) return 0;
+    if (msg == WM_NCACTIVATE || msg == WM_ERASEBKGND) return TRUE;
     if (h == meter && msg == WM_PAINT) {
         paint();
         return 0;
@@ -493,8 +467,7 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 leave();
             return 0;
         }
-        if (msg == WM_MOUSEACTIVATE)
-            return MA_NOACTIVATE;
+        if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
         if (msg == WM_LBUTTONDBLCLK || msg == WM_RBUTTONUP) {
             popup(msg == WM_LBUTTONDBLCLK ? MenuPage::Sleep : MenuPage::Settings);
             return 0;
@@ -509,14 +482,20 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             handleTimer(wp);
             return 0;
         }
+        const bool trayRestart = taskbar && msg == taskbar;
         if ((idleBudget || trimRequested) &&
             (msg == WM_CLOSE || msg == WM_ENDSESSION || msg == WM_TIMECHANGE || msg == WM_DISPLAYCHANGE ||
              msg == WM_POWERBROADCAST || msg == WM_FONTCHANGE || msg == MonitorWorker::completion ||
-             (taskbar && msg == taskbar)))
+             trayRestart))
             resumeWork();
-        if (liteActive && (msg == WM_CANCELMODE || msg == WM_DISPLAYCHANGE))
-            liteActive->done = true;
-        if (msg == WM_INITMENUPOPUP && trackedDisplayMenu && HMENU(wp) == trackedDisplayMenu) {
+        if (msg == WM_CANCELMODE || msg == WM_DISPLAYCHANGE || trayRestart ||
+            (msg == WM_POWERBROADCAST && wp == PBT_APMSUSPEND) || msg == WM_CLOSE ||
+            (msg == WM_ENDSESSION && wp)) {
+            session.wheel = 0;
+            if (liteActive) liteActive->done = true;
+            if (session.native && msg != WM_CANCELMODE) EndMenu();
+        }
+        if (msg == WM_INITMENUPOPUP && session.picker && HMENU(wp) == session.picker) {
             if (!displaysKnown && !discoveryPending)
                 discoverDisplays();
             fillDisplays(HMENU(wp));
@@ -537,7 +516,7 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                       lp == NIN_KEYSELECT || (lp == WM_CONTEXTMENU && DWORD(wp) == 0xffffffff));
             return 0;
         }
-        if (msg == taskbar && taskbar) {
+        if (trayRestart) {
             leave();
             addTray();
             return 0;
@@ -565,8 +544,6 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (msg == WM_CLOSE || msg == WM_ENDSESSION) {
             if (msg == WM_CLOSE || wp) {
-                if (trackedMenu)
-                    EndMenu();
                 endColor();
                 PostQuitMessage(0);
             }
@@ -607,8 +584,7 @@ int runApp(HINSTANCE instance, const wchar_t* cmd) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     HANDLE singleton =
         CreateMutexW(nullptr, FALSE, testing ? L"Local\\BWTestWindow" : L"Local\\BrightWheelDesktop");
-    if (!singleton)
-        return 1;
+    if (!singleton) return 1;
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         CloseHandle(singleton);
         return 0;
@@ -627,8 +603,7 @@ int runApp(HINSTANCE instance, const wchar_t* cmd) {
     owner = make(0, name);
     pad = make(WS_EX_NOACTIVATE | WS_EX_LAYERED, L"Brightness Input");
     meter = make(WS_EX_NOACTIVATE, L"Brightness Level");
-    if (!owner || !pad || !meter || !SetLayeredWindowAttributes(pad, 0, 2, LWA_ALPHA))
-        return 2;
+    if (!owner || !pad || !meter || !SetLayeredWindowAttributes(pad, 0, 2, LWA_ALPHA)) return 2;
     for (int i = 0; i < 4; i++)
         icons[i] = sun(i);
     DWORD n = sizeof(step), pref = 5;
@@ -699,8 +674,7 @@ bool mayHaveArguments(const wchar_t* command) {
         return *command && command[1];
     }
     for (; *command; ++command)
-        if (*command == L' ' || *command == L'\t' || *command == L'"')
-            return true;
+        if (*command == L' ' || *command == L'\t' || *command == L'"') return true;
     return false;
 }
 

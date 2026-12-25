@@ -61,6 +61,4 @@ static bool sameText(const wchar_t* left, const wchar_t* right) {
     }
     return *left == *right;
 }
-static int clamp(int value, int low, int high) {
-    return value < low ? low : value > high ? high : value;
-}
+static int clamp(int value, int low, int high) { return value < low ? low : value > high ? high : value; }

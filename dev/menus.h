@@ -3,8 +3,7 @@
 
 #include "choices.h"
 void power(int item) {
-    if (testing)
-        return;
+    if (testing) return;
     if (item == MenuId::sleep) {
         auto lib = LoadLibraryExW(L"PowrProf.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         auto suspend = lib ? systemProc<decltype(&SetSuspendState)>(lib, "SetSuspendState") : nullptr;
@@ -22,8 +21,7 @@ void power(int item) {
             return;
         wchar_t file[MAX_PATH] = {};
         UINT count = GetSystemDirectoryW(file, MAX_PATH);
-        if (!count || count + _countof(L"\\shutdown.exe") > MAX_PATH)
-            return;
+        if (!count || count + _countof(L"\\shutdown.exe") > MAX_PATH) return;
         lstrcatW(file, L"\\shutdown.exe");
         launchItem(owner, file, restart ? L"/r /t 0" : L"/s /t 0", SW_HIDE);
     }
@@ -31,8 +29,7 @@ void power(int item) {
 #include "menu-paint.h"
 void fillDisplays(HMENU displays) {
     while (GetMenuItemCount(displays) > 0) {
-        if (!DeleteMenu(displays, 0, MF_BYPOSITION))
-            return;
+        if (!DeleteMenu(displays, 0, MF_BYPOSITION)) return;
     }
     for (int i = 1; i < displayChoiceCount(); ++i) {
         Choice row = displayChoice(i);
@@ -44,11 +41,9 @@ HMENU build(MenuPage page, HMENU* displayMenu = nullptr) {
     struct ResetRows {
         ~ResetRows() { rowArena.reset(); }
     } reset;
-    if (!prepareChoices(page))
-        return nullptr;
+    if (!prepareChoices(page)) return nullptr;
     HMENU menu = CreatePopupMenu();
-    if (!menu)
-        return nullptr;
+    if (!menu) return nullptr;
     HMENU picker = nullptr;
     for (size_t i = 0; i < rowArena.used; ++i) {
         const auto& row = rowArena.slots[i];
@@ -76,44 +71,49 @@ HMENU build(MenuPage page, HMENU* displayMenu = nullptr) {
     return menu;
 }
 // TrackPopupMenuEx runs a nested message loop. Watch its input only while open.
-HMENU trackedMenu = nullptr, trackedDisplayMenu = nullptr;
-RECT trayBounds = {};
-bool keyboardMenu = false;
-POINT keyboardPointer = {};
+// Win32 callbacks run inside the menu loop. Reset their shared state on
+// every page so a previous dismissal cannot replay a stale wheel event.
+struct MenuSession {
+    HMENU native, picker;
+    RECT anchor;
+    POINT keyboardAt;
+    ULONGLONG outsideSince, nextAnchorCheck;
+    int wheel;
+    bool keyboard, powerPage;
+    void keyboardInput() {
+        outsideSince = 0;
+        keyboard = GetCursorPos(&keyboardAt) != FALSE;
+    }
+} session;
 void liteRefresh();
 void displayListChanged() {
     liteRefresh();
-    if (trackedDisplayMenu)
-        fillDisplays(trackedDisplayMenu);
+    if (session.picker)
+        fillDisplays(session.picker);
 }
-bool powerPage = false;
-ULONGLONG outsideSince = 0, nextAnchorCheck = 0;
-int resumeWheel = 0;
 bool overMenu(POINT p);
 // Start a fresh grace period on each departure. The icon and its gap to
 // the menu count as hover, including when moving back from the More page.
 bool menuExpired(POINT p, RECT icon, bool overPopup, ULONGLONG now) {
     // Explorer can move the icon while either menu is open. Release the
     // transparent input window if its saved rectangle belongs to a new icon.
-    if (nextAnchorCheck && now >= nextAnchorCheck) {
+    if (session.nextAnchorCheck && now >= session.nextAnchorCheck) {
         RECT current;
-        nextAnchorCheck = now + 1000;
-        if (!area(current) || !EqualRect(&icon, &current))
-            return true;
+        session.nextAnchorCheck = now + 1000;
+        if (!area(current) || !EqualRect(&icon, &current)) return true;
     }
-    if (keyboardMenu) {
-        if (keyboardPointer.x == p.x && keyboardPointer.y == p.y)
-            return false;
-        keyboardMenu = false;
+    if (session.keyboard) {
+        if (session.keyboardAt.x == p.x && session.keyboardAt.y == p.y) return false;
+        session.keyboard = false;
     }
     InflateRect(&icon, 5, 5);
     if (overPopup || PtInRect(&icon, p)) {
-        outsideSince = 0;
+        session.outsideSince = 0;
         return false;
     }
-    if (!outsideSince)
-        outsideSince = now;
-    return now - outsideSince >= 5000;
+    if (!session.outsideSince)
+        session.outsideSince = now;
+    return now - session.outsideSince >= 5000;
 }
 UINT wheelMessage(UINT msg, LPARAM lp) {
     if (msg == WM_GESTURE) {
@@ -124,21 +124,19 @@ UINT wheelMessage(UINT msg, LPARAM lp) {
             return WM_MOUSEHWHEEL; // Dismiss without generating a brightness step.
         }
     }
-    if (msg == WM_POINTERWHEEL)
-        return WM_MOUSEWHEEL;
-    if (msg == WM_POINTERHWHEEL)
-        return WM_MOUSEHWHEEL;
+    if (msg == WM_POINTERWHEEL) return WM_MOUSEWHEEL;
+    if (msg == WM_POINTERHWHEEL) return WM_MOUSEHWHEEL;
     return msg;
 }
 LRESULT CALLBACK trayWheel(int code, WPARAM msg, LPARAM data) {
-    if (code == HC_ACTION && trackedMenu && (msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL)) {
+    if (code == HC_ACTION && session.native && (msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL)) {
         const auto& mouse = *reinterpret_cast<const MSLLHOOKSTRUCT*>(data);
         bool onMenu = overMenu(mouse.pt);
-        bool onIcon = PtInRect(&trayBounds, mouse.pt) && !onMenu;
+        bool onIcon = PtInRect(&session.anchor, mouse.pt) && !onMenu;
         if (onIcon || onMenu) {
             int delta = static_cast<short>(HIWORD(mouse.mouseData));
             if (onIcon && msg == WM_MOUSEWHEEL)
-                resumeWheel = delta;
+                session.wheel = delta;
             EndMenu();
             return 1;
         }
@@ -147,37 +145,33 @@ LRESULT CALLBACK trayWheel(int code, WPARAM msg, LPARAM data) {
 }
 bool overMenu(POINT p) {
     HWND h = WindowFromPoint(p);
-    if (!h || GetWindowThreadProcessId(h, nullptr) != GetCurrentThreadId())
-        return false;
+    if (!h || GetWindowThreadProcessId(h, nullptr) != GetCurrentThreadId()) return false;
     wchar_t cls[16] = {};
     GetClassNameW(h, cls, 16);
     return sameText(cls, L"#32768"); // Includes the open display-picker submenu.
 }
 void CALLBACK checkMenu(HWND, UINT, UINT_PTR, DWORD) {
-    if (!trackedMenu)
-        return;
+    if (!session.native) return;
     POINT p = {};
-    if (!GetCursorPos(&p) || menuExpired(p, trayBounds, overMenu(p), GetTickCount64()))
+    if (!GetCursorPos(&p) || menuExpired(p, session.anchor, overMenu(p), GetTickCount64()))
         EndMenu();
 }
 LRESULT CALLBACK filterMenuInput(int code, WPARAM wp, LPARAM lp) {
-    if (code == MSGF_MENU && trackedMenu) {
+    if (code == MSGF_MENU && session.native) {
         auto& msg = *reinterpret_cast<MSG*>(lp);
-        if (msg.message == WM_RBUTTONDOWN)
-            return 1;
+        if (msg.message == WM_RBUTTONDOWN) return 1;
         const UINT event = wheelMessage(msg.message, msg.lParam);
         if (event == WM_RBUTTONUP || event == WM_MOUSEWHEEL || event == WM_MOUSEHWHEEL) {
             int delta = GET_WHEEL_DELTA_WPARAM(msg.wParam);
             POINT p = {};
             if (event == WM_MOUSEWHEEL && GetCursorPos(&p) &&
-                PtInRect(&trayBounds, p) && !overMenu(p))
-                resumeWheel = delta;
+                PtInRect(&session.anchor, p) && !overMenu(p))
+                session.wheel = delta;
             EndMenu();
             return 1;
         }
         if (msg.message == WM_KEYDOWN) {
-            outsideSince = 0;
-            keyboardMenu = GetCursorPos(&keyboardPointer) != FALSE;
+            session.keyboardInput();
         }
     }
     return CallNextHookEx(nullptr, code, wp, lp);
@@ -185,19 +179,22 @@ LRESULT CALLBACK filterMenuInput(int code, WPARAM wp, LPARAM lp) {
 #include "lite-window.h"
 int trackNativeMenu(RECT anchor, MenuPage page) {
     SetForegroundWindow(owner);
-    HMENU menu = build(page, &trackedDisplayMenu);
-    if (!menu)
-        return 0;
-    trackedMenu = menu;
+    HMENU menu = build(page, &session.picker);
+    if (!menu) return 0;
+    session.native = menu;
     constexpr UINT menuWatchTimer = 7;
     auto timer = SetTimer(owner, menuWatchTimer, 100, checkMenu);
+    if (!timer) {
+        session.native = session.picker = nullptr;
+        DestroyMenu(menu);
+        return 0;
+    }
     HHOOK filter = SetWindowsHookExW(WH_MSGFILTER, filterMenuInput, nullptr, GetCurrentThreadId());
     HHOOK wheel = SetWindowsHookExW(WH_MOUSE_LL, trayWheel, GetModuleHandleW(nullptr), 0);
     int item = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_CENTERALIGN | TPM_BOTTOMALIGN,
                                 (anchor.left + anchor.right) / 2, anchor.top - 2, owner, nullptr);
-    trackedMenu = trackedDisplayMenu = nullptr;
-    if (timer)
-        KillTimer(owner, timer);
+    session.native = session.picker = nullptr;
+    KillTimer(owner, timer);
     if (wheel)
         UnhookWindowsHookEx(wheel);
     if (filter)
@@ -209,29 +206,17 @@ int trackNativeMenu(RECT anchor, MenuPage page) {
 void executeMenuCommand(int item) {
     switch (item) {
     case 0:
-        if (keyboardMenu && added)
+        if (session.keyboard && added)
             notifyTray(NIM_SETFOCUS);
         break;
-    case MenuId::flux:
-        toggleFlux();
-        break;
-    case MenuId::startup:
-        toggleStartup();
-        break;
-    case MenuId::displaySettings:
-        openDisplaySettings();
-        break;
-    case MenuId::exit:
-        PostMessageW(owner, WM_CLOSE, 0, 0);
-        break;
-    case MenuId::rescan:
-        discoverDisplays();
-        break;
+    case MenuId::flux: toggleFlux(); break;
+    case MenuId::startup: toggleStartup(); break;
+    case MenuId::displaySettings: openDisplaySettings(); break;
+    case MenuId::exit: PostMessageW(owner, WM_CLOSE, 0, 0); break;
+    case MenuId::rescan: discoverDisplays(); break;
     case MenuId::sleep:
     case MenuId::restart:
-    case MenuId::shutDown:
-        power(item);
-        break;
+    case MenuId::shutDown: power(item); break;
     default:
         if (validStep(item)) {
             DWORD value = DWORD(item);
@@ -248,26 +233,23 @@ void executeMenuCommand(int item) {
 }
 
 void popup(MenuPage page, bool keyboard = false) {
-    if (menuUp)
-        return;
+    if (menuUp) return;
     resumeWork();
     RECT r = {};
     const bool anchored = area(r);
     if (!anchored) {
         POINT p = {};
-        if (!GetCursorPos(&p))
-            return;
+        if (!GetCursorPos(&p)) return;
         r = {p.x, p.y, p.x + 1, p.y + 1};
     }
     menuUp = true;
     leave();
     for (;;) {
-        resumeWheel = 0;
-        outsideSince = 0;
-        trayBounds = r;
-        nextAnchorCheck = anchored ? GetTickCount64() + 1000 : 0;
-        keyboardMenu = keyboard && GetCursorPos(&keyboardPointer);
-        powerPage = page != MenuPage::Settings;
+        session = {};
+        session.anchor = r;
+        session.nextAnchorCheck = anchored ? GetTickCount64() + 1000 : 0;
+        if (keyboard) session.keyboardInput();
+        session.powerPage = page != MenuPage::Settings;
         int item = liteTrack(r, page);
         if (item < 0)
             item = trackNativeMenu(r, page);
@@ -280,11 +262,10 @@ void popup(MenuPage page, bool keyboard = false) {
     }
     PostMessageW(owner, WM_NULL, 0, 0);
     menuUp = false;
-    nextAnchorCheck = 0;
+    const int delta = session.wheel;
+    session = {};
     idleLater();
-    if (resumeWheel) {
-        int delta = resumeWheel;
-        resumeWheel = 0;
+    if (delta) {
         hover();
         if (active) {
             if (delta < 0 && level == 0) {

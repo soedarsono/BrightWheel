@@ -64,8 +64,7 @@ int displayChoiceCount() {
     return 2 + int(internalAvailable) + int(externalCount); // Back, screens, rescan.
 }
 Choice displayChoice(int row) {
-    if (row == 0)
-        return {L"<   Back", 0, 0};
+    if (row == 0) return {L"<   Back", 0, 0};
     --row;
     if (internalAvailable) {
         if (!row)
@@ -75,7 +74,6 @@ Choice displayChoice(int row) {
     if (unsigned(row) < externalCount)
         return {externalDisplays[row].label, firstExternal + unsigned(row),
                 row == selectedExternal ? UINT(MF_CHECKED) : 0u};
-    if (discoveryPending)
-        return {L"Detecting displays\x2026", 0, MF_GRAYED};
+    if (discoveryPending) return {L"Detecting displays\x2026", 0, MF_GRAYED};
     return {L"Detect displays again", MenuId::rescan, 0};
 }
