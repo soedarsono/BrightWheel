@@ -21,14 +21,7 @@ pub(super) unsafe fn area() -> Option<RECT> {
     (Shell_NotifyIconGetRect(&id, &mut r) >= 0 && IsRectEmpty(&r) == 0).then_some(r)
 }
 pub(super) unsafe fn sun(i: usize) -> HICON {
-    LoadImageW(
-        GetModuleHandleW(null()),
-        (100 + i) as *const u16,
-        IMAGE_ICON,
-        32,
-        32,
-        0,
-    )
+    LoadImageW(GetModuleHandleW(null()), (100 + i) as *const u16, IMAGE_ICON, 32, 32, 0)
 }
 fn tier(b: i32) -> usize {
     match b {
@@ -58,9 +51,9 @@ pub(super) unsafe fn add_tray() {
         n.Anonymous.uVersion = 4;
         Shell_NotifyIconW(NIM_SETVERSION, &n);
         edit(|u| u.last_tier = tier(u.level) as i32);
-        KillTimer(ui().owner, 2);
+        KillTimer(ui().owner, timer::TRAY_RETRY);
     } else {
-        SetTimer(ui().owner, 2, 3000, None);
+        SetTimer(ui().owner, timer::TRAY_RETRY, 3000, None);
     }
 }
 pub(super) unsafe fn update(b: Option<i32>) {
@@ -72,12 +65,19 @@ pub(super) unsafe fn update(b: Option<i32>) {
         }
     });
     let u = ui();
-    let t = tier(new) as i32;
-    if new >= 0 && u.added && u.last_tier != t && Shell_NotifyIconW(NIM_MODIFY, &icon_data()) != 0 {
-        edit(|u| u.last_tier = t)
-    }
     if u.active && !u.meter.is_null() {
         InvalidateRect(u.meter, null(), 0);
+    }
+    let t = tier(new) as i32;
+    if new < 0 || !u.added || u.last_tier == t {
+        return;
+    }
+    // Paint before calling Explorer, which may block during a tier change.
+    if u.active {
+        UpdateWindow(u.meter);
+    }
+    if Shell_NotifyIconW(NIM_MODIFY, &icon_data()) != 0 {
+        edit(|u| u.last_tier = t)
     }
 }
 pub(super) unsafe fn leave() {
@@ -88,7 +88,7 @@ pub(super) unsafe fn leave() {
         u.checking_minimum = false;
         u.scroll = Scroll::default()
     });
-    KillTimer(u.owner, 1);
+    KillTimer(u.owner, timer::HOVER);
     ShowWindow(u.pad, SW_HIDE);
     ShowWindow(u.meter, SW_HIDE);
     idle()
@@ -102,7 +102,7 @@ pub(super) unsafe fn hover() {
     if cursor().is_none_or(|p| PtInRect(&r, p) == 0) {
         return;
     }
-    KillTimer(u.owner, 6);
+    KillTimer(u.owner, timer::IDLE);
     edit(|u| {
         u.rect = r;
         u.active = true;
@@ -119,17 +119,13 @@ pub(super) unsafe fn hover() {
         SWP_NOACTIVATE | SWP_SHOWWINDOW,
     );
     read_level();
-    let mut mi = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
+    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     GetMonitorInfoW(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST), &mut mi);
     let scale = |x: i32| (x * GetDpiForWindow(u.pad) as i32 + 48) / 96;
     let width = scale(if ui().level >= 0 { 128 } else { 180 });
     let height = scale(31);
-    let x = ((r.left + r.right - width) / 2)
-        .max(mi.rcWork.left + 8)
-        .min(mi.rcWork.right - width - 8);
+    let x =
+        ((r.left + r.right - width) / 2).max(mi.rcWork.left + 8).min(mi.rcWork.right - width - 8);
     let mut y = r.top - height - scale(5);
     if y < mi.rcWork.top {
         y = r.bottom + 10
@@ -138,15 +134,7 @@ pub(super) unsafe fn hover() {
     if SetWindowRgn(u.meter, region, 0) == 0 {
         DeleteObject(region);
     }
-    SetWindowPos(
-        u.meter,
-        HWND_TOPMOST,
-        x,
-        y,
-        width,
-        height,
-        SWP_NOACTIVATE | SWP_SHOWWINDOW,
-    );
+    SetWindowPos(u.meter, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     let mut track = TRACKMOUSEEVENT {
         cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
         dwFlags: TME_LEAVE,
@@ -154,7 +142,9 @@ pub(super) unsafe fn hover() {
         ..Default::default()
     };
     TrackMouseEvent(&mut track);
-    SetTimer(u.owner, 1, 360, None);
+    if SetTimer(u.owner, timer::HOVER, 360, None) == 0 {
+        leave();
+    }
 }
 pub(super) unsafe fn paint() {
     let u = ui();
@@ -213,11 +203,7 @@ fn stack_labels_cover_entire_range() {
     }
 }
 fn label_text(buffer: &mut [u16; 20], level: i32) -> usize {
-    let text = if level < 0 {
-        "Use display settings"
-    } else {
-        "Brightness: "
-    };
+    let text = if level < 0 { "Use display settings" } else { "Brightness: " };
     for (slot, unit) in buffer.iter_mut().zip(text.encode_utf16()) {
         *slot = unit;
     }
@@ -245,7 +231,7 @@ unsafe fn populate_picker(sub: HMENU) {
             AppendMenuW(
                 sub,
                 if d.using_panel() { MF_CHECKED } else { 0 },
-                24,
+                command::BUILT_IN,
                 w!("Built-in screen"),
             );
         }
@@ -256,11 +242,11 @@ unsafe fn populate_picker(sub: HMENU) {
                 AppendMenuW(
                     sub,
                     if d.selected == Some(i) { MF_CHECKED } else { 0 },
-                    1000 + i,
+                    command::FIRST_EXTERNAL + i,
                     name.as_ptr(),
                 );
             }
-            AppendMenuW(sub, 0, 25, w!("Detect displays again"));
+            AppendMenuW(sub, 0, command::RESCAN, w!("Detect displays again"));
         }
     });
 }
@@ -279,16 +265,38 @@ pub(super) unsafe fn refresh_picker() {
         populate_picker(sub);
     }
 }
-pub(super) unsafe fn build_menu(page: usize) -> HMENU {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MenuPage {
+    Settings,
+    Sleep,
+    More,
+}
+
+// Win32 returns a numeric command. Reserve 1..=10 for percentage steps
+// and a separate range for the indices of discovered external monitors.
+pub(super) mod command {
+    pub const STARTUP: usize = 20;
+    pub const SETTINGS: usize = 21;
+    pub const EXIT: usize = 22;
+    pub const FLUX: usize = 23;
+    pub const BUILT_IN: usize = 24;
+    pub const RESCAN: usize = 25;
+    pub const SLEEP: usize = 50;
+    pub const MORE: usize = 51;
+    pub const RESTART: usize = 52;
+    pub const SHUT_DOWN: usize = 53;
+    pub const FIRST_EXTERNAL: usize = 1000;
+}
+pub(super) unsafe fn build_menu(page: MenuPage) -> HMENU {
     let m = CreatePopupMenu();
     let add = |id: usize, label: *const u16, flag: u32| {
         AppendMenuW(m, flag, id, label);
     };
     let checked = |b: bool| if b { MF_CHECKED } else { 0 };
     let u = ui();
-    if page == 0 {
-        add(22, w!("Turn OFF BrightWheel"), 0);
-        add(21, w!("Display settings"), 0);
+    if page == MenuPage::Settings {
+        add(command::EXIT, w!("Turn OFF BrightWheel"), 0);
+        add(command::SETTINGS, w!("Display settings"), 0);
         let sub = CreatePopupMenu();
         populate_picker(sub);
         add(sub as usize, w!("Brightness display"), MF_POPUP);
@@ -303,10 +311,10 @@ pub(super) unsafe fn build_menu(page: usize) -> HMENU {
             add(n, label, checked(n == u.step as usize))
         }
         add(0, w!(""), MF_SEPARATOR);
-        add(20, w!("Start with Windows"), checked(startup()));
+        add(command::STARTUP, w!("Start with Windows"), checked(startup()));
         let k = flux::strength(flux::time().0);
         add(
-            23,
+            command::FLUX,
             if !u.flux {
                 w!("Flux mode")
             } else if u.paused {
@@ -321,13 +329,13 @@ pub(super) unsafe fn build_menu(page: usize) -> HMENU {
             checked(u.flux),
         );
     } else {
-        if page == 1 {
-            add(51, w!("More…"), 0)
+        if page == MenuPage::Sleep {
+            add(command::MORE, w!("More…"), 0)
         } else {
-            add(52, w!("Restart…"), 0);
-            add(53, w!("Shut down…"), 0)
+            add(command::RESTART, w!("Restart…"), 0);
+            add(command::SHUT_DOWN, w!("Shut down…"), 0)
         }
-        add(50, w!("Sleep"), 0)
+        add(command::SLEEP, w!("Sleep"), 0)
     }
     m
 }
@@ -336,7 +344,7 @@ thread_local! {
     static KEYBOARD_AT: Cell<Option<POINT>> = const { Cell::new(None) };
     static RESUME_WHEEL: Cell<i32> = const { Cell::new(0) };
     static OUTSIDE_SINCE: Cell<u64> = const { Cell::new(0) };
-    static TRACKED_MENU: Cell<Option<(RECT, bool)>> = const { Cell::new(None) };
+    static TRACKED_MENU: Cell<Option<RECT>> = const { Cell::new(None) };
 }
 unsafe fn over_menu_at(p: POINT) -> bool {
     let h = WindowFromPoint(p);
@@ -346,33 +354,31 @@ unsafe fn over_menu_at(p: POINT) -> bool {
         && GetClassNameW(h, class.as_mut_ptr(), 16) == 6
         && class[..6].iter().copied().eq("#32768".encode_utf16())
 }
-fn keep_power_menu(message: u32, delta: i32) -> bool {
-    TRACKED_MENU.get().is_some_and(|(_, power)| power)
-        && (message == WM_MOUSEHWHEEL || (message == WM_MOUSEWHEEL && delta <= 0))
+// Only a vertical scroll over the icon resumes brightness control. Wait for
+// the native menu loop to unwind before replaying that delta exactly once.
+unsafe fn dismiss_wheel(anchor: RECT, point: POINT, message: u32, data: usize) -> bool {
+    let on_menu = over_menu_at(point);
+    let on_icon = !on_menu && PtInRect(&anchor, point) != 0;
+    if on_icon && matches!(message, WM_MOUSEWHEEL | WM_POINTERWHEEL) {
+        RESUME_WHEEL.set((data >> 16) as i16 as i32);
+    }
+    on_icon || on_menu
 }
 unsafe extern "system" fn tray_wheel(code: i32, msg: usize, data: isize) -> isize {
     if code == HC_ACTION as i32 && matches!(msg as u32, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) {
-        if let Some((anchor, power)) = TRACKED_MENU.get() {
-            let mouse = &*(data as *const MSLLHOOKSTRUCT);
-            let on_menu = over_menu_at(mouse.pt);
-            let on_icon = !on_menu && PtInRect(&anchor, mouse.pt) != 0;
-            if on_icon || on_menu {
-                let delta = (mouse.mouseData >> 16) as i16 as i32;
-                if keep_power_menu(msg as u32, delta) {
-                    return 1;
-                }
-                if power && on_icon && msg as u32 == WM_MOUSEWHEEL {
-                    RESUME_WHEEL.set(delta);
-                }
-                EndMenu();
-                return 1;
-            }
+        let m = &*(data as *const MSLLHOOKSTRUCT);
+        if TRACKED_MENU
+            .get()
+            .is_some_and(|r| dismiss_wheel(r, m.pt, msg as u32, m.mouseData as usize))
+        {
+            EndMenu();
+            return 1;
         }
     }
     CallNextHookEx(null_mut(), code, msg, data)
 }
 unsafe extern "system" fn check_menu(_: HWND, _: u32, _: usize, _: u32) {
-    let Some((anchor, _)) = TRACKED_MENU.get() else {
+    let Some(mut margin) = TRACKED_MENU.get() else {
         return;
     };
     let Some(p) = cursor() else {
@@ -385,64 +391,64 @@ unsafe extern "system" fn check_menu(_: HWND, _: u32, _: usize, _: u32) {
         }
         KEYBOARD_AT.set(None);
     }
-    let mut margin = anchor;
     InflateRect(&mut margin, 5, 5);
     if over_menu_at(p) || PtInRect(&margin, p) != 0 {
         OUTSIDE_SINCE.set(0);
         return;
     }
     let now = GetTickCount64();
-    if OUTSIDE_SINCE.get() == 0 {
+    let since = OUTSIDE_SINCE.get();
+    if since == 0 {
         OUTSIDE_SINCE.set(now);
+    } else if now - since >= 5000 {
+        EndMenu();
     }
-    if now - OUTSIDE_SINCE.get() < 5000 {
-        return;
+}
+unsafe fn consume_gesture(lp: isize) -> bool {
+    use windows_sys::Win32::UI::Input::Touch::*;
+    let handle = lp as HGESTUREINFO;
+    let mut info = GESTUREINFO { cbSize: size_of::<GESTUREINFO>() as u32, ..Default::default() };
+    if GetGestureInfo(handle, &mut info) == 0 || !matches!(info.dwID, GID_ZOOM | GID_PAN) {
+        return false;
     }
-    EndMenu();
+    CloseGestureInfoHandle(handle);
+    true
 }
 unsafe extern "system" fn filter_menu_input(code: i32, wp: usize, lp: isize) -> isize {
     if code == MSGF_MENU as i32 && TRACKED_MENU.get().is_some() {
         let msg = &*(lp as *const MSG);
-        match msg.message {
+        let dismiss = match msg.message {
             WM_KEYDOWN => {
                 OUTSIDE_SINCE.set(0);
                 KEYBOARD_AT.set(cursor());
+                false
             }
             WM_RBUTTONDOWN => return 1,
-            WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_RBUTTONUP => {
-                let delta = (msg.wParam >> 16) as i16 as i32;
-                if keep_power_menu(msg.message, delta) {
-                    return 1;
+            WM_RBUTTONUP => true,
+            WM_GESTURE => consume_gesture(msg.lParam),
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_POINTERWHEEL | WM_POINTERHWHEEL => {
+                if let (Some(anchor), Some(p)) = (TRACKED_MENU.get(), cursor()) {
+                    dismiss_wheel(anchor, p, msg.message, msg.wParam);
                 }
-                if msg.message == WM_MOUSEWHEEL
-                    && TRACKED_MENU.get().is_some_and(|(icon, power)| {
-                        power
-                            && cursor().is_some_and(|p| PtInRect(&icon, p) != 0 && !over_menu_at(p))
-                    })
-                {
-                    RESUME_WHEEL.set(delta);
-                }
-                EndMenu();
-                return 1;
+                true
             }
-            _ => {}
+            _ => false,
+        };
+        if dismiss {
+            EndMenu();
+            return 1;
         }
     }
     CallNextHookEx(null_mut(), code, wp, lp)
 }
-pub(super) unsafe fn popup(mut page: usize, keyboard: bool) {
+pub(super) unsafe fn popup(mut page: MenuPage, keyboard: bool) {
     if ui().menu {
         return;
     }
     let initial = cursor();
-    let Some(r) = area().or_else(|| {
-        initial.map(|p| RECT {
-            left: p.x,
-            right: p.x + 1,
-            top: p.y,
-            bottom: p.y + 1,
-        })
-    }) else {
+    let Some(r) = area()
+        .or_else(|| initial.map(|p| RECT { left: p.x, right: p.x + 1, top: p.y, bottom: p.y + 1 }))
+    else {
         return;
     };
     edit(|u| u.menu = true);
@@ -456,11 +462,11 @@ pub(super) unsafe fn popup(mut page: usize, keyboard: bool) {
         if m.is_null() {
             break;
         }
-        if page == 0 {
+        if page == MenuPage::Settings {
             PICKER.set(GetSubMenu(m, 2));
         }
-        KEYBOARD_AT.set(if keyboard && page == 0 { initial } else { None });
-        TRACKED_MENU.set(Some((r, page != 0)));
+        KEYBOARD_AT.set(if keyboard && page == MenuPage::Settings { initial } else { None });
+        TRACKED_MENU.set(Some(r));
         let filter = SetWindowsHookExW(
             WH_MSGFILTER,
             Some(filter_menu_input),
@@ -468,7 +474,7 @@ pub(super) unsafe fn popup(mut page: usize, keyboard: bool) {
             GetCurrentThreadId(),
         );
         let wheel = SetWindowsHookExW(WH_MOUSE_LL, Some(tray_wheel), GetModuleHandleW(null()), 0);
-        let timer = SetTimer(owner, 7, 100, Some(check_menu));
+        let timer = SetTimer(owner, timer::MENU, 100, Some(check_menu));
         let item = TrackPopupMenuEx(
             m,
             TPM_RETURNCMD | TPM_CENTERALIGN | TPM_BOTTOMALIGN,
@@ -479,7 +485,7 @@ pub(super) unsafe fn popup(mut page: usize, keyboard: bool) {
         ) as usize;
         PICKER.set(null_mut());
         if timer != 0 {
-            KillTimer(owner, 7);
+            KillTimer(owner, timer::MENU);
         }
         if !wheel.is_null() {
             UnhookWindowsHookEx(wheel);
@@ -493,55 +499,46 @@ pub(super) unsafe fn popup(mut page: usize, keyboard: bool) {
             Shell_NotifyIconW(NIM_SETFOCUS, &icon_data());
         }
         match item {
-            51 => {
-                page = 2;
+            command::MORE => {
+                page = MenuPage::More;
                 continue;
             }
             1 | 2 | 5 | 10 => {
                 if save(w!("Step"), item as u32) {
                     edit(|u| u.step = item as i32)
                 } else {
-                    MessageBoxW(
-                        owner,
-                        w!("Could not save the brightness step."),
-                        NAME,
-                        MB_OK,
-                    );
+                    notice(w!("Could not save the brightness step."));
                 }
             }
-            20 => toggle_start(),
-            21 => settings(),
-            22 => {
+            command::STARTUP => toggle_start(),
+            command::SETTINGS => settings(),
+            command::EXIT => {
                 PostMessageW(owner, WM_CLOSE, 0, 0);
             }
-            23 => {
+            command::FLUX => {
                 let value = !ui().flux;
                 if save(w!("Flux"), value as u32) {
                     edit(|u| u.flux = value);
                     flux::schedule()
                 } else {
-                    MessageBoxW(owner, w!("Could not save Flux mode."), NAME, MB_OK);
+                    notice(w!("Could not save Flux mode."));
                 }
             }
-            25 => {
+            command::RESCAN => {
                 clear_recovery();
                 discover_external()
             }
-            24 => {
-                clear_recovery();
-                DISPLAYS.with_borrow_mut(|d| d.select(None));
-                read_level()
-            }
-            1000.. => {
+            command::BUILT_IN | command::FIRST_EXTERNAL.. => {
                 clear_recovery();
                 DISPLAYS.with_borrow_mut(|d| {
-                    if item - 1000 < d.labels().count() {
-                        d.select(Some(item - 1000))
+                    let index = item.checked_sub(command::FIRST_EXTERNAL);
+                    if index.is_none_or(|i| i < d.labels().count()) {
+                        d.select(index)
                     }
                 });
                 read_level()
             }
-            50 | 52 | 53 => power(item),
+            command::SLEEP | command::RESTART | command::SHUT_DOWN => power(item),
             _ => {}
         }
         break;
@@ -552,7 +549,13 @@ pub(super) unsafe fn popup(mut page: usize, keyboard: bool) {
     let delta = RESUME_WHEEL.replace(0);
     if delta != 0 {
         hover();
-        if ui().active && (delta > 0 || ui().level > 0) {
+        if ui().active {
+            if delta < 0 && ui().level == 0 {
+                edit(|u| {
+                    u.scroll.dismissed = true;
+                    u.scroll.last = GetTickCount64();
+                });
+            }
             wheel(delta);
         }
     }

@@ -14,37 +14,32 @@ class Text {
     }
     template <size_t N> explicit Text(wchar_t (&out)[N]) : Text(out, N) {}
 
-    Text& character(wchar_t value) {
+    void character(wchar_t ch) {
         if (room > 1) {
-            *next++ = value;
+            *next++ = ch;
             *next = 0;
             --room;
         }
-        return *this;
     }
-    Text& append(const wchar_t* value) {
+    void append(const wchar_t* value) {
         while (*value && room > 1)
             character(*value++);
-        return *this;
     }
-    Text& number(unsigned long long value) {
+    // Screen coordinates are signed. Monitor levels can span the full DWORD range.
+    void append(long long value) {
+        if (value < 0)
+            character(L'-');
+        auto n = value < 0 ? 0ull - value : static_cast<unsigned long long>(value);
         wchar_t digits[20];
-        size_t count = 0;
+        unsigned count = 0;
         do {
-            digits[count++] = wchar_t(L'0' + value % 10);
-            value /= 10;
-        } while (value);
+            digits[count++] = wchar_t(L'0' + n % 10);
+            n /= 10;
+        } while (n);
         while (count)
             character(digits[--count]);
-        return *this;
     }
-    Text& integer(int value) {
-        if (value < 0) {
-            character(L'-');
-            return number(0u - unsigned(value));
-        }
-        return number(unsigned(value));
-    }
+    template <typename... Args> void write(Args... parts) { (append(parts), ...); }
 };
 
 // Diagnostic strings use ASCII only. WriteFile works with redirected stdout
@@ -67,9 +62,5 @@ static bool sameText(const wchar_t* left, const wchar_t* right) {
     return *left == *right;
 }
 static int clamp(int value, int low, int high) {
-    if (value < low)
-        return low;
-    if (value > high)
-        return high;
-    return value;
+    return value < low ? low : value > high ? high : value;
 }

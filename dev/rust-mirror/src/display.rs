@@ -1,6 +1,7 @@
 //! Built-in LCD control, DDC/CI discovery and percent-to-hardware conversion.
 use super::display_worker::{Request, Response, Worker, WriteBrightness};
 use super::*;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use windows_sys::Win32::Devices::Display::{
     DISPLAYPOLICY_AC, DISPLAYPOLICY_DC, DISPLAY_BRIGHTNESS, IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS,
     IOCTL_VIDEO_QUERY_SUPPORTED_BRIGHTNESS, IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS, PHYSICAL_MONITOR,
@@ -87,17 +88,41 @@ pub(super) struct Inventory {
 // are process-wide. The worker transfers exclusive ownership under its mutex.
 unsafe impl Send for Inventory {}
 
+// A slow DDC/CI read can span several wheel events. Store the effect of the
+// gesture on 0 and 100 as well as the net change. At 100, +5 then -5 must
+// produce 95, even though the net change is zero. No event queue is needed.
+#[derive(Default)]
+pub(super) struct PendingSteps {
+    offset: i32,
+    floor: i32,
+    headroom: i32,
+    pub last_step_down: bool,
+}
+impl PendingSteps {
+    fn add(&mut self, change: i32) {
+        self.offset = (self.offset + change).clamp(-100, 100);
+        self.floor = (self.floor + change).clamp(0, 100);
+        self.headroom = (self.headroom - change).clamp(0, 100);
+        self.last_step_down = change < 0;
+    }
+    pub fn apply(&self, actual: i32) -> i32 {
+        (actual + self.offset).clamp(self.floor, 100 - self.headroom)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Displays {
     worker: Worker,
     monitors: Vec<Snapshot>,
     diagnostics: Option<Inventory>,
+    lcd: Option<OwnedHandle>,
     steps: Option<u128>,
     pub internal: bool,
     pub selected: Option<usize>,
     preferred: Option<String>,
     pub rescan: bool,
-    adjustment: Option<i32>,
+    // Some(empty) means the read is still in flight, even after leaving the icon.
+    pending: Option<PendingSteps>,
     pub known: bool,
     pub scanning: bool,
 }
@@ -108,8 +133,8 @@ pub fn percent(low: u32, v: u32, high: u32) -> Option<i32> {
     let range = u64::from(high - low);
     Some(((u64::from(v - low) * 100 + range / 2) / range) as i32)
 }
-unsafe fn open_panel() -> HANDLE {
-    CreateFileW(
+unsafe fn open_panel() -> Option<OwnedHandle> {
+    let h = CreateFileW(
         w!(r"\\.\LCD"),
         0,
         FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -117,14 +142,11 @@ unsafe fn open_panel() -> HANDLE {
         OPEN_EXISTING,
         0,
         null_mut(),
-    )
+    );
+    (h != INVALID_HANDLE_VALUE).then(|| OwnedHandle::from_raw_handle(h))
 }
 
-unsafe fn supported_levels() -> u128 {
-    let h = open_panel();
-    if h == INVALID_HANDLE_VALUE {
-        return 0;
-    }
+unsafe fn supported_levels(h: HANDLE) -> u128 {
     let mut values = [0u8; 256];
     let mut n = 0;
     let ok = DeviceIoControl(
@@ -137,15 +159,13 @@ unsafe fn supported_levels() -> u128 {
         &mut n,
         null_mut(),
     );
-    CloseHandle(h);
     if ok == 0 || n as usize > values.len() {
         return 0;
     }
-    values[..n as usize]
-        .iter()
-        .filter(|&&v| v <= 100)
-        .fold(0u128, |bits, &v| bits | (1u128 << v))
+    values[..n as usize].iter().filter(|&&v| v <= 100).fold(0u128, |bits, &v| bits | (1u128 << v))
 }
+// Stay in the requested direction. Break ties by moving farther from the
+// current level so a small scroll can still advance a coarse panel.
 fn nearest_level(levels: u128, current: i32, target: i32) -> i32 {
     if levels == 0 || target == current || levels & (1u128 << target) != 0 {
         return target;
@@ -158,11 +178,7 @@ fn nearest_level(levels: u128, current: i32, target: i32) -> i32 {
         .unwrap_or(current)
 }
 
-unsafe fn panel(target: Option<i32>) -> Option<i32> {
-    let h = open_panel();
-    if h == INVALID_HANDLE_VALUE {
-        return None;
-    }
+unsafe fn panel(h: HANDLE, target: Option<i32>) -> Option<i32> {
     let mut d = DISPLAY_BRIGHTNESS::default();
     let bytes = size_of_val(&d) as u32;
     let mut n = 0;
@@ -177,50 +193,34 @@ unsafe fn panel(target: Option<i32>) -> Option<i32> {
         null_mut(),
     ) != 0
         && n >= bytes;
-    let result = if ok {
-        let ac = match u32::from(d.ucDisplayPolicy) {
-            DISPLAYPOLICY_AC => true,
-            DISPLAYPOLICY_DC => false,
-            _ => {
-                let mut s = SYSTEM_POWER_STATUS::default();
-                GetSystemPowerStatus(&mut s) != 0 && s.ACLineStatus == 1
-            }
-        };
-        if let Some(v) = target {
-            d.ucDisplayPolicy = if ac {
-                DISPLAYPOLICY_AC
-            } else {
-                DISPLAYPOLICY_DC
-            } as u8;
-            if ac {
-                d.ucACBrightness = v as u8;
-            } else {
-                d.ucDCBrightness = v as u8;
-            }
-            (DeviceIoControl(
-                h,
-                IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS,
-                (&d as *const DISPLAY_BRIGHTNESS).cast(),
-                bytes,
-                null_mut(),
-                0,
-                &mut n,
-                null_mut(),
-            ) != 0)
-                .then_some(v)
-        } else {
-            let level = if ac {
-                d.ucACBrightness
-            } else {
-                d.ucDCBrightness
-            };
-            (level <= 100).then_some(i32::from(level))
+    if !ok {
+        return None;
+    }
+    let ac = match u32::from(d.ucDisplayPolicy) {
+        DISPLAYPOLICY_AC => true,
+        DISPLAYPOLICY_DC => false,
+        _ => {
+            let mut s = SYSTEM_POWER_STATUS::default();
+            GetSystemPowerStatus(&mut s) != 0 && s.ACLineStatus == 1
         }
-    } else {
-        None
     };
-    CloseHandle(h);
-    result
+    let level = if ac { &mut d.ucACBrightness } else { &mut d.ucDCBrightness };
+    let Some(v) = target else {
+        return (*level <= 100).then_some(i32::from(*level));
+    };
+    *level = u8::try_from(v).ok().filter(|v| *v <= 100)?;
+    d.ucDisplayPolicy = if ac { DISPLAYPOLICY_AC } else { DISPLAYPOLICY_DC } as u8;
+    (DeviceIoControl(
+        h,
+        IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS,
+        (&d as *const DISPLAY_BRIGHTNESS).cast(),
+        bytes,
+        null_mut(),
+        0,
+        &mut n,
+        null_mut(),
+    ) != 0)
+        .then_some(v)
 }
 unsafe extern "system" fn collect(m: HMONITOR, _: HDC, _: *mut RECT, ctx: isize) -> i32 {
     let state = &mut *(ctx as *mut Inventory);
@@ -250,8 +250,8 @@ unsafe extern "system" fn collect(m: HMONITOR, _: HDC, _: *mut RECT, ctx: isize)
         }
         let desc = physical.szPhysicalMonitorDescription;
         let label = string(&desc).replace('&', "&&");
-        let mut dev = DISPLAY_DEVICEW::default();
-        dev.cb = size_of::<DISPLAY_DEVICEW>() as u32;
+        let mut dev =
+            DISPLAY_DEVICEW { cb: size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
         EnumDisplayDevicesW(
             info.szDevice.as_ptr(),
             i as u32,
@@ -304,11 +304,7 @@ impl Inventory {
     }
     pub(super) fn read(&mut self, index: usize) -> Option<Reading> {
         let m = self.monitors.get_mut(index)?;
-        let mut r = Reading {
-            low: 0,
-            value: 0,
-            high: 0,
-        };
+        let mut r = Reading { low: 0, value: 0, high: 0 };
         if unsafe { (self.api.as_ref()?.read)(m.handle, &mut r.low, &mut r.value, &mut r.high) }
             == 0
         {
@@ -348,9 +344,27 @@ impl Displays {
     pub fn using_panel(&self) -> bool {
         self.internal && self.selected.is_none() && self.preferred.is_none()
     }
-    pub unsafe fn refresh_panel(&mut self) {
+    pub fn release_panel(&mut self) {
+        self.lcd = None;
         self.steps = None;
-        self.internal = panel(None).is_some();
+    }
+    fn panel_handle(&mut self) -> Option<HANDLE> {
+        if self.lcd.is_none() {
+            self.lcd = unsafe { open_panel() };
+        }
+        Some(self.lcd.as_ref()?.as_raw_handle())
+    }
+    unsafe fn access_panel(&mut self, target: Option<i32>) -> Option<i32> {
+        let result = panel(self.panel_handle()?, target);
+        if result.is_none() {
+            // Reopen on the next request. A failed write must never be replayed.
+            self.release_panel();
+        }
+        result
+    }
+    pub unsafe fn refresh_panel(&mut self) {
+        self.release_panel();
+        self.internal = self.access_panel(None).is_some();
     }
     pub unsafe fn init(&mut self, diagnostic: bool) -> bool {
         self.refresh_panel();
@@ -380,7 +394,7 @@ impl Displays {
         if let Some(i) = self.selected.take() {
             self.preferred = Some(std::mem::take(&mut self.monitors[i].key));
         }
-        self.adjustment = None;
+        self.pending = None;
         self.monitors = Vec::new();
         self.scanning = true;
         true
@@ -392,11 +406,11 @@ impl Displays {
         self.preferred = None;
         if !self.scanning && self.selected != display {
             self.worker.cancel_pending();
-            self.adjustment = None;
+            self.pending = None;
             self.selected = display;
             if let Some(i) = display {
                 if self.worker.submit(Request::Read(i)) {
-                    self.adjustment = Some(0);
+                    self.pending = Some(PendingSteps::default());
                 } else {
                     self.monitors[i].reading = None;
                 }
@@ -432,34 +446,33 @@ impl Displays {
                 if !self.worker.submit(Request::Read(i)) {
                     return None;
                 }
-                self.adjustment = Some(0);
+                self.pending = Some(PendingSteps::default());
             }
             self.external_level()
         } else if self.using_panel() {
-            panel(None)
+            self.access_panel(None)
         } else {
             None
         }
     }
     pub fn read_pending(&self) -> bool {
-        self.adjustment.is_some()
+        self.pending.is_some()
     }
     pub fn defer(&mut self, change: i32) {
-        if let Some(steps) = &mut self.adjustment {
-            *steps = (*steps + change).clamp(-100, 100);
+        if let Some(steps) = &mut self.pending {
+            steps.add(change);
         }
     }
     pub fn cancel_steps(&mut self) {
         if self.read_pending() {
-            self.adjustment = Some(0);
+            self.pending = Some(PendingSteps::default());
         }
     }
-    pub fn take_adjustment(&mut self) -> i32 {
-        self.adjustment.take().unwrap_or(0)
+    pub fn take_steps(&mut self) -> Option<PendingSteps> {
+        self.pending.take()
     }
     pub fn rounded_above_min(&self) -> bool {
-        self.current()
-            .is_some_and(|r| r.value > r.low && r.level() == Some(0))
+        self.current().is_some_and(|r| r.value > r.low && r.level() == Some(0))
     }
     pub fn confirm_minimum(&mut self) -> bool {
         self.selected.is_some_and(|i| {
@@ -473,9 +486,8 @@ impl Displays {
         if self.selected.is_some() {
             return self.current()?.target(p);
         }
-        let levels = *self
-            .steps
-            .get_or_insert_with(|| unsafe { supported_levels() });
+        let h = self.panel_handle()?;
+        let levels = *self.steps.get_or_insert_with(|| unsafe { supported_levels(h) });
         Some(nearest_level(levels, current, p) as u32)
     }
     pub unsafe fn write(&mut self, current: i32, p: i32) -> Option<i32> {
@@ -497,7 +509,7 @@ impl Displays {
             if raw as i32 == current {
                 Some(current)
             } else {
-                panel(Some(raw as i32))
+                self.access_panel(Some(raw as i32))
             }
         } else {
             None
@@ -519,30 +531,22 @@ impl Displays {
             }
             return devices.write(i, raw.value).is_some() && devices.read(i) == Some(raw);
         }
-        panel(None) == Some(orig) || (panel(Some(orig)).is_some() && panel(None) == Some(orig))
+        self.access_panel(None) == Some(orig)
+            || (self.access_panel(Some(orig)).is_some() && self.access_panel(None) == Some(orig))
     }
     pub fn release(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        self.release_panel();
         self.worker.shutdown()
     }
     pub fn report(&self) {
         println!(
             "Built-in brightness: {}\nPhysical displays exposing DDC/CI brightness: {}",
-            if self.internal {
-                "available"
-            } else {
-                "unavailable"
-            },
+            if self.internal { "available" } else { "unavailable" },
             self.monitors.len()
         );
         for (i, m) in self.monitors.iter().enumerate() {
             if let Some(r) = m.reading {
-                println!(
-                    "Display {}: range {}..{}, current {}",
-                    i + 1,
-                    r.low,
-                    r.high,
-                    r.value
-                )
+                println!("Display {}: range {}..{}, current {}", i + 1, r.low, r.high, r.value)
             }
         }
     }
@@ -602,33 +606,15 @@ mod tests {
     }
     #[test]
     fn delayed_external_writes_coalesce_recover_and_release_handle() {
-        let api = Api {
-            _dll: Library(null_mut()),
-            count,
-            enumerate,
-            read,
-            write,
-            close,
-        };
+        let api = Api { _dll: Library(null_mut()), count, enumerate, read, write, close };
         let info = Snapshot {
             label: wide("Test"),
             key: "id".into(),
-            reading: Some(Reading {
-                low: 2,
-                value: 6,
-                high: 10,
-            }),
+            reading: Some(Reading { low: 2, value: 6, high: 10 }),
         };
-        let monitor = Monitor {
-            handle: null_mut(),
-            close,
-            info: info.clone(),
-        };
+        let monitor = Monitor { handle: null_mut(), close, info: info.clone() };
         let mut d = Displays {
-            worker: Worker::fake(Inventory {
-                monitors: vec![monitor],
-                api: Some(api),
-            }),
+            worker: Worker::fake(Inventory { monitors: vec![monitor], api: Some(api) }),
             monitors: vec![info],
             selected: Some(0),
             known: true,
@@ -708,30 +694,48 @@ mod tests {
 
     #[test]
     fn unplug_does_not_redirect_scroll_to_another_screen() {
-        let mut d = Displays {
-            internal: true,
-            preferred: Some("selected".into()),
-            ..Default::default()
-        };
-        let other = Snapshot {
-            key: "other".into(),
-            label: wide("Other"),
-            reading: None,
-        };
+        let mut d =
+            Displays { internal: true, preferred: Some("selected".into()), ..Default::default() };
+        let other = Snapshot { key: "other".into(), label: wide("Other"), reading: None };
         d.replace(vec![other.clone()]);
         assert!(!d.using_panel());
         assert_eq!(d.selected, None);
-        let selected = Snapshot {
-            key: "selected".into(),
-            label: wide("Selected"),
-            reading: None,
-        };
+        let selected = Snapshot { key: "selected".into(), label: wide("Selected"), reading: None };
         d.replace(vec![other, selected]);
         assert_eq!(d.selected, Some(1));
         d.select(None);
         assert!(d.using_panel());
     }
 
+    #[test]
+    fn failed_query_releases_stale_handle_and_levels() {
+        // NUL is an owned Windows handle, but never a brightness device.
+        let mut d = Displays {
+            internal: true,
+            lcd: Some(std::fs::File::open("NUL").unwrap().into()),
+            steps: Some(1),
+            ..Displays::default()
+        };
+        let h = d.lcd.as_ref().unwrap().as_raw_handle();
+        assert_eq!(d.panel_handle(), Some(h));
+        assert!(unsafe { d.read() }.is_none());
+        assert!(d.lcd.is_none() && d.steps.is_none());
+    }
+
+    #[test]
+    fn deferred_steps_match_replaying_each_step() {
+        for first in [-100, -5, 5, 100] {
+            for second in [-100, -5, 5, 100] {
+                let mut steps = PendingSteps::default();
+                steps.add(first);
+                steps.add(second);
+                for level in 0..=100 {
+                    let after_first = (level + first).clamp(0, 100);
+                    assert_eq!(steps.apply(level), (after_first + second).clamp(0, 100));
+                }
+            }
+        }
+    }
     #[test]
     fn coarse_panel_steps_and_raw_zero() {
         let levels = (1u128 << 40) | (1u128 << 50) | (1u128 << 60);
@@ -741,11 +745,7 @@ mod tests {
         assert_eq!(nearest_level(levels, 60, 45), 40);
         assert_eq!(nearest_level(levels, 60, 62), 60);
         assert_eq!(nearest_level(0, 40, 45), 45);
-        let tick = Reading {
-            low: 0,
-            value: 1,
-            high: 1000,
-        };
+        let tick = Reading { low: 0, value: 1, high: 1000 };
         assert_eq!(tick.level(), Some(0));
         assert_eq!(tick.target(0), Some(0));
     }

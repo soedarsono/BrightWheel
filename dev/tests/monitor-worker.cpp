@@ -159,6 +159,17 @@ int main() {
     check(panelLevels.target(40, 45) == 50 && panelLevels.target(50, 48) == 40, "supported laptop steps");
     check(panelLevels.target(40, 75) == 100 && panelLevels.target(100, 75) == 50,
           "supported-level tie breaks");
+    // Compare the compact gesture state with replaying every step, even
+    // after full sweeps that saturate both ends of the range.
+    for (int start = 0; start <= 100; ++start) {
+        PendingSteps gesture;
+        int expected = start;
+        for (int change : {5, -10, 7, 120, -20, 5, -130, 30, -15, 100, -1}) {
+            gesture.add(change);
+            expected = clamp(expected + change, 0, 100);
+            check(gesture.apply(start) == expected, "clamped gesture replay");
+        }
+    }
     FakeDisplay first;
     attach(currentDisplays, first);
     selectedExternal = 0;
@@ -203,6 +214,24 @@ int main() {
     submit(0);
     done();
     check(!needsLastStep() && first.raw == 0, "final raw step");
+    // The physical value can change while the cached one is still on screen.
+    auto reverseAtLimit = [&](int cached, int actual, int firstStep, int preview, int expected) {
+        update(cached);
+        first.raw = DWORD(actual * 10);
+        first.block();
+        readPanel();
+        first.waitUntilStarted();
+        deferDisplayStep(firstStep, GetTickCount64());
+        deferDisplayStep(-firstStep, GetTickCount64());
+        check(level == preview, "reversal preview");
+        first.unblock();
+        done();
+        check(level == expected && first.raw == DWORD(expected * 10), "rebased reversal at a limit");
+    };
+    reverseAtLimit(100, 100, 5, 95, 95);
+    reverseAtLimit(0, 0, -5, 5, 5);
+    reverseAtLimit(100, 60, 5, 95, 60);
+    reverseAtLimit(40, 0, -5, 40, 5);
     first.raw = 400;
     readPanel();
     done();

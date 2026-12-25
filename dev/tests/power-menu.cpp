@@ -14,18 +14,25 @@ static BOOL WINAPI testCursor(POINT* p) {
 enum Action { moveAway, wheel, rightClick, iconHover };
 struct Case {
     const char* name;
-    int page;
+    MenuPage page;
     Action action;
     unsigned minMs, maxMs;
+    UINT message = WM_MOUSEWHEEL;
+    int delta = 30;
 };
 static const Case cases[] = {
-    {"Sleep hover back to icon", 1, iconHover, 10400, 12800},
-    {"Sleep pointer departure", 1, moveAway, 5200, 6900},
-    {"More pointer departure", 2, moveAway, 5200, 6900},
-    {"Sleep scroll", 1, wheel, 500, 1400},
-    {"Sleep right-click", 1, rightClick, 200, 1400},
+    {"Sleep hover back to icon", MenuPage::Sleep, iconHover, 10400, 12800},
+    {"Sleep pointer departure", MenuPage::Sleep, moveAway, 5200, 6900},
+    {"More pointer departure", MenuPage::More, moveAway, 5200, 6900},
+    {"Settings down", MenuPage::Settings, wheel, 200, 1300, WM_MOUSEWHEEL, -30},
+    {"Sleep down", MenuPage::Sleep, wheel, 200, 1300, WM_MOUSEWHEEL, -30},
+    {"Sleep up", MenuPage::Sleep, wheel, 200, 1300},
+    {"Sleep horizontal", MenuPage::Sleep, wheel, 200, 1300, WM_MOUSEHWHEEL},
+    {"More pinch out", MenuPage::More, wheel, 200, 1300, WM_MOUSEWHEEL, -12},
+    {"More pinch in", MenuPage::More, wheel, 200, 1300, WM_MOUSEWHEEL, 12},
+    {"Sleep right-click", MenuPage::Sleep, rightClick, 200, 1400},
 };
-static Action action;
+static const Case* current;
 static ULONGLONG opened;
 static void CALLBACK inject(HWND h, UINT, UINT_PTR timer, DWORD) {
     HWND menu = nullptr;
@@ -39,7 +46,7 @@ static void CALLBACK inject(HWND h, UINT, UINT_PTR timer, DWORD) {
         menu = liteActive->h;
     if (!menu)
         return;
-    switch (action) {
+    switch (current->action) {
     case iconHover: {
         if (GetTickCount64() - opened < 5400) {
             RECT row = {};
@@ -60,12 +67,7 @@ static void CALLBACK inject(HWND h, UINT, UINT_PTR timer, DWORD) {
         pointer = {-20000, -20000};
         break;
     case wheel:
-        if (powerPage && GetTickCount64() - opened < 500) {
-            PostMessageW(menu, WM_MOUSEWHEEL, MAKEWPARAM(0, -120), 0);
-            PostMessageW(menu, WM_MOUSEHWHEEL, MAKEWPARAM(0, 120), 0);
-            return;
-        }
-        PostMessageW(menu, WM_MOUSEWHEEL, MAKEWPARAM(0, 120), 0);
+        PostMessageW(menu, current->message, MAKEWPARAM(current->page == MenuPage::More ? MK_CONTROL : 0, current->delta), 0);
         break;
     case rightClick:
         PostMessageW(menu, WM_RBUTTONDOWN, MK_RBUTTON, 0);
@@ -76,6 +78,12 @@ static void CALLBACK inject(HWND h, UINT, UINT_PTR timer, DWORD) {
 }
 bool gestures() {
     Scroll s;
+    s.dismissed = true;
+    s.last = 100;
+    if (s.apply(-120, 200, 0) || s.apply(-120, 600, 0) || s.apply(-120, 900, 0) ||
+        s.apply(-120, 1500, 0) || s.apply(-120, 1800, 0) || s.apply(-120, 2000, 0) != showPower)
+        return false;
+    s = {};
     // Time and travel must both qualify, and the step to zero does not count.
     if (s.apply(-120, 100, 5) || s.apply(-45, 200, 0) || s.apply(-44, 450, 0) ||
         s.apply(-1, 451, 0) != showPower)
@@ -93,8 +101,8 @@ bool gestures() {
 bool hoverTimers() {
     RECT icon = {100, 100, 130, 130};
     POINT away = {0, 0};
-    for (int page = 0; page < 3; ++page) {
-        powerPage = page != 0;
+    for (MenuPage page : {MenuPage::Settings, MenuPage::Sleep, MenuPage::More}) {
+        powerPage = page != MenuPage::Settings;
         outsideSince = 0;
         constexpr ULONGLONG limit = 5000;
         if (menuExpired(away, icon, false, 100) || menuExpired({115, 98}, icon, false, 100 + limit) ||
@@ -130,11 +138,11 @@ int main() {
     if (!owner)
         return 1;
     // Verify the power pages do not inherit the display picker shortcut.
-    if (!prepareChoices(1) || rowArena.used != 2 || rowArena.slots[0].id != 51 ||
-        rowArena.slots[1].id != 50)
+    if (!prepareChoices(MenuPage::Sleep) || rowArena.used != 2 || rowArena.slots[0].id != MenuId::more ||
+        rowArena.slots[1].id != MenuId::sleep)
         return 8;
-    if (!prepareChoices(2) || rowArena.used != 3 || rowArena.slots[0].id != 52 ||
-        rowArena.slots[1].id != 53 || rowArena.slots[2].id != 50)
+    if (!prepareChoices(MenuPage::More) || rowArena.used != 3 || rowArena.slots[0].id != MenuId::restart ||
+        rowArena.slots[1].id != MenuId::shutDown || rowArena.slots[2].id != MenuId::sleep)
         return 9;
     powerPage = true;
     LitePopup probe = {};
@@ -148,7 +156,7 @@ int main() {
     rowArena.reset();
     powerPage = false;
     keyboardMenu = false;
-    HMENU settingsMenu = build(0);
+    HMENU settingsMenu = build(MenuPage::Settings);
     wchar_t label[40] = {};
     GetMenuStringW(settingsMenu, 22, label, 40, MF_BYCOMMAND);
     DestroyMenu(settingsMenu);
@@ -156,7 +164,7 @@ int main() {
         return 2;
     for (const auto& c : cases) {
         pointer = {GetSystemMetrics(SM_CXSCREEN) / 2, GetSystemMetrics(SM_CYSCREEN) / 2};
-        action = c.action;
+        current = &c;
         opened = GetTickCount64();
         if (!SetTimer(owner, 77, 300, inject) ||
             !SetTimer(owner, 78, c.maxMs + 100, [](HWND, UINT, UINT_PTR, DWORD) {
@@ -179,5 +187,5 @@ int main() {
     if (liteWindow)
         DestroyWindow(liteWindow);
     DestroyWindow(owner);
-    puts("PASS: sleep menu, directional wheel, timeout and More");
+    puts("PASS: shared scroll dismissal, timeout and More");
 }

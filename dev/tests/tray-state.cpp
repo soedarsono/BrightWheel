@@ -3,14 +3,32 @@
 #define _WIN32_WINNT 0x0a00
 #include <windows.h>
 #include <ntddvdeo.h>
+#include <shellapi.h>
 #include <cstdio>
 
-static int opens = 0, writeCalls = 0, failRead = 0;
+static int opens = 0, reads = 0, writeCalls = 0, failRead = 0;
 static bool failSet = false;
 static BYTE physical = 40;
+static int capabilityQueries, capabilityFailures, iconUpdates;
+static BOOL WINAPI fakeIcon(DWORD command, NOTIFYICONDATAW*) {
+    return command == NIM_MODIFY && ++iconUpdates > 1;
+}
+static RECT explorerRect;
+static HRESULT WINAPI fakeRect(const NOTIFYICONIDENTIFIER*, RECT* out) {
+    *out = explorerRect;
+    return S_OK;
+}
+static FARPROC WINAPI fakeProc(HMODULE module, LPCSTR name) {
+    if (!lstrcmpA(name, "Shell_NotifyIconGetRect"))
+        return reinterpret_cast<FARPROC>(fakeRect);
+    if (!lstrcmpA(name, "Shell_NotifyIconW"))
+        return reinterpret_cast<FARPROC>(fakeIcon);
+    return GetProcAddress(module, name);
+}
 static BOOL WINAPI fakeLcd(HANDLE, DWORD request, LPVOID input, DWORD, LPVOID out, DWORD, DWORD* bytes,
                            LPOVERLAPPED) {
     if (request == IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS) {
+        ++reads;
         if (failRead) {
             --failRead;
             return FALSE;
@@ -19,6 +37,15 @@ static BOOL WINAPI fakeLcd(HANDLE, DWORD request, LPVOID input, DWORD, LPVOID ou
         value.ucDisplayPolicy = DISPLAYPOLICY_AC;
         value.ucACBrightness = physical;
         *bytes = sizeof(value);
+        return TRUE;
+    }
+    if (request == IOCTL_VIDEO_QUERY_SUPPORTED_BRIGHTNESS) {
+        if (++capabilityQueries <= capabilityFailures)
+            return FALSE;
+        auto levels = static_cast<BYTE*>(out);
+        levels[0] = 40;
+        levels[1] = 60;
+        *bytes = 2;
         return TRUE;
     }
     if (request == IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS) {
@@ -30,11 +57,13 @@ static BOOL WINAPI fakeLcd(HANDLE, DWORD request, LPVOID input, DWORD, LPVOID ou
     }
     return FALSE;
 }
+#define GetProcAddress fakeProc
 #define DeviceIoControl fakeLcd
 #define CreateFileW(...) (++opens, CreateEventW(nullptr, TRUE, FALSE, nullptr))
 #include "../BrightWheel.cpp"
 #undef CreateFileW
 #undef DeviceIoControl
+#undef GetProcAddress
 
 static MAGCOLOREFFECT screen;
 static bool rejectWrite = false;
@@ -60,6 +89,21 @@ static BOOL WINAPI writeFilter(MAGCOLOREFFECT* in) {
 }
 int main() {
     initializeDefaults();
+    PanelLevels levels = {};
+    capabilityFailures = 1;
+    levels.query(nullptr);
+    levels.query(nullptr);
+    levels.query(nullptr);
+    if (capabilityQueries != 2 || levels.target(40, 45) != 60)
+        return 51;
+    levels = {};
+    capabilityQueries = 0;
+    capabilityFailures = 100;
+    for (int i = 0; i < 10; ++i)
+        levels.query(nullptr);
+    if (capabilityQueries != 2 || levels.target(40, 45) != 45)
+        return 52;
+    capabilityFailures = 10000; // The remaining tests use a continuously adjustable LCD.
     testing = true;
     internalAvailable = active = true;
     owner = CreateWindowW(L"STATIC", L"test", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
@@ -67,39 +111,50 @@ int main() {
     if (!owner || !pad)
         return 1;
     meter = pad;
+    // A new value during a burst should be painted on the existing deadline.
+    // Leaving the icon must cancel it, including a queued stale WM_TIMER.
+    lastLabel = 100;
+    redrawLabel(false, 105);
+    if (!meterPending)
+        return 59;
+    handleTimer(meterTimer);
+    if (meterPending)
+        return 60;
+    lastLabel = 100;
+    redrawLabel(false, 105);
+    leave();
+    handleTimer(meterTimer);
+    if (meterPending || active || lastLabel)
+        return 61;
+    active = true;
     update(40);
     auto wheel = []() { proc(pad, WM_MOUSEWHEEL, MAKEWPARAM(0, 120), 0); };
-    auto key = [](BYTE value) {
-        physical = value;
-        POWERBROADCAST_SETTING note = {};
-        note.PowerSetting = currentBrightness;
-        note.DataLength = 1;
-        note.Data[0] = value;
-        proc(owner, WM_POWERBROADCAST, PBT_POWERSETTINGCHANGE, reinterpret_cast<LPARAM>(&note));
-    };
-    scroll.last = GetTickCount64();
-    key(50);
-    wheel();
-    if (physical != 55 || level != 55 || panelDirty)
+    // The visible hover already owns a faster check. An idle tick must
+    // neither query the panel again nor disturb a gesture.
+    physical = 50;
+    proc(owner, WM_TIMER, lcdSyncTimer, 0);
+    if (reads || level != 40)
         return 2;
-    key(65);
-    proc(owner, WM_TIMER, 8, 0);
-    if (level != 65 || panelDirty)
+    checkLcd();
+    if (reads != 1 || level != 50)
         return 3;
-    // An old notification should not displace the actual level.
-    scroll.last = GetTickCount64();
-    key(30);
-    physical = 65;
-    wheel();
-    if (level != 70 || physical != 70)
+    // Menu pages do not own the panel either.
+    active = false;
+    menuUp = true;
+    physical = 60;
+    proc(owner, WM_TIMER, lcdSyncTimer, 0);
+    if (reads != 1 || level != 50)
         return 4;
+    menuUp = false;
+    active = true;
     // A new wheel burst should read the real level when an unannounced
     // hardware change happened during the previous hover.
     scroll = {};
     physical = 25;
     update(65);
+    const int beforeBurst = reads;
     wheel();
-    if (physical != 30 || level != 30 || panelDirty)
+    if (reads != beforeBurst + 1 || physical != 30 || level != 30)
         return 45;
     // Do not rebase the next tick of a gesture on a lagging device read.
     physical = 25;
@@ -109,24 +164,58 @@ int main() {
     active = false;
     scroll = {};
     physical = 70;
-    proc(owner, WM_TIMER, 12, 0);
+    proc(owner, WM_TIMER, lcdSyncTimer, 0);
     if (level != 70)
         return 47;
     // Failure of a background check leaves the last good reading alone.
     physical = 30;
     failRead = 2;
-    proc(owner, WM_TIMER, 12, 0);
+    proc(owner, WM_TIMER, lcdSyncTimer, 0);
     if (level != 70)
         return 48;
-    proc(owner, WM_TIMER, 12, 0);
+    proc(owner, WM_TIMER, lcdSyncTimer, 0);
     if (level != 30)
         return 49;
+    int previousReads = reads;
+    initializeBrightness();
+    if (!usingInternalPanel() || level != physical || reads != previousReads + 1)
+        return 57;
+    // Explorer rejects the first icon change. Retry on the next normal LCD tick.
+    added = true;
+    lastTier = tier(physical);
+    physical = 80;
+    checkLcd();
+    if (iconUpdates != 1 || lastTier == tier(80) || level != 80)
+        return 53;
+    checkLcd();
+    checkLcd();
+    if (iconUpdates != 2 || lastTier != tier(80))
+        return 54;
+    added = false;
+    RECT anchor = {10, 10, 30, 30};
+    POINT cursor = {20, 20};
+    explorerRect = anchor;
+    nextAnchorCheck = 1000;
+    if (menuExpired(cursor, anchor, false, 1000))
+        return 55;
+    OffsetRect(&explorerRect, 30, 0);
+    if (menuExpired(cursor, anchor, false, 1999) || !menuExpired(cursor, anchor, false, 2000))
+        return 56;
+    nextAnchorCheck = 0;
+    physical = 30;
+    update(30);
+    // Timer setup can fail transiently. The next ordinary LCD tick must retry.
+    flux = false;
+    fluxTimerFailed = true;
+    proc(owner, WM_TIMER, lcdSyncTimer, 0);
+    if (fluxTimerFailed)
+        return 58;
     // An external display selection forbids an internal timer read.
-    const auto oldOpens = opens;
+    const auto oldReads = reads;
     selectedExternal = 0;
     physical = 70;
-    proc(owner, WM_TIMER, 12, 0);
-    if (level != 30 || opens != oldOpens)
+    proc(owner, WM_TIMER, lcdSyncTimer, 0);
+    if (level != 30 || reads != oldReads)
         return 50;
     selectedExternal = -1;
     physical = 70;
@@ -237,5 +326,5 @@ int main() {
     DestroyWindow(pad);
     DestroyWindow(owner);
     std::puts(
-        "PASS: hardware keys, delayed reconciliation, filter ownership, paused retries and restoration");
+        "PASS: hardware keys, filter ownership, paused retries and restoration");
 }

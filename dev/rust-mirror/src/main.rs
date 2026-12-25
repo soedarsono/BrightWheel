@@ -40,6 +40,19 @@ mod registry;
 use registry::*;
 mod tray;
 use tray::*;
+
+// All timers share the owner window. Registration and WM_TIMER must use the same ID.
+mod timer {
+    pub const HOVER: usize = 1;
+    pub const TRAY_RETRY: usize = 2;
+    pub const TOPOLOGY: usize = 3;
+    pub const FLUX: usize = 5;
+    pub const IDLE: usize = 6;
+    pub const MENU: usize = 7;
+    pub const PANEL_SYNC: usize = 8;
+    pub const DISPLAY_RETRY: usize = 9;
+}
+
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
@@ -76,6 +89,7 @@ const CLASS: *const u16 = w!("BrightWheelNative");
 const BRIGHT: GUID = GUID::from_u128(0x8ffee2c6_2d01_46be_adb9_398addc5b4ff);
 const TRAY: u32 = WM_APP + 12;
 const DISPLAY_DONE: u32 = WM_APP + 13;
+const STEP_LIFETIME_MS: u64 = 1500;
 // Outside the 0–100 brightness range, matching the C++ gesture result.
 const SHOW_POWER_MENU: i32 = 101;
 #[derive(Default, Clone, Copy)]
@@ -83,14 +97,17 @@ struct Scroll {
     carry: i32,
     amount: i32,
     precision: bool,
+    dismissed: bool,
     last: u64,
     since: u64,
 }
 impl Scroll {
+    // A pause starts a new gesture. Do not carry a partial notch across gestures.
+    fn new_burst(&self, now: u64) -> bool {
+        self.last == 0 || now.saturating_sub(self.last) > 430
+    }
     fn ticks(&mut self, delta: i32, now: u64) -> i32 {
-        if now.saturating_sub(self.last) > 430
-            || (self.carry != 0 && self.carry.signum() != delta.signum())
-        {
+        if self.new_burst(now) || (self.carry != 0 && self.carry.signum() != delta.signum()) {
             self.carry = 0;
         }
         self.last = now;
@@ -100,25 +117,25 @@ impl Scroll {
         ticks
     }
     fn apply(&mut self, delta: i32, now: u64, level: i32, step: i32, touchpad: bool) -> i32 {
-        let gap = now.saturating_sub(self.last) > 430;
-        if gap || delta > 0 || level != 0 {
+        if self.new_burst(now) || delta > 0 || level != 0 {
             self.since = 0;
             self.amount = 0;
             self.precision = false;
+            self.dismissed = false;
         }
         if delta < 0 && level == 0 {
             self.last = now;
+            // Ignore momentum from the swipe that just dismissed the Sleep menu.
+            if self.dismissed {
+                return 0;
+            }
             if self.amount == 0 {
                 self.since = now
             }
             self.precision |= touchpad || delta % 120 != 0;
             self.amount -= delta;
             self.carry = 0;
-            let (delay, units) = if self.precision {
-                (250, 90)
-            } else {
-                (500, 180)
-            };
+            let (delay, units) = if self.precision { (250, 90) } else { (500, 180) };
             if now.saturating_sub(self.since) >= delay && self.amount >= units {
                 *self = Self::default();
                 return SHOW_POWER_MENU;
@@ -179,7 +196,7 @@ unsafe fn recover_display() {
         return;
     }
     let delay = u.recovery_delay.max(500);
-    if SetTimer(u.owner, 9, delay, None) != 0 {
+    if SetTimer(u.owner, timer::DISPLAY_RETRY, delay, None) != 0 {
         edit(|u| {
             u.recovery_queued = true;
             u.recovery_delay = delay * 2;
@@ -188,7 +205,7 @@ unsafe fn recover_display() {
 }
 unsafe fn clear_recovery() {
     if ui().recovery_queued {
-        KillTimer(ui().owner, 9);
+        KillTimer(ui().owner, timer::DISPLAY_RETRY);
     }
     edit(|u| {
         u.recovery_queued = false;
@@ -202,7 +219,7 @@ unsafe fn read_level() {
     }
     let level = DISPLAYS.with_borrow_mut(|d| d.read());
     edit(|u| u.panel_dirty = false);
-    KillTimer(ui().owner, 8);
+    KillTimer(ui().owner, timer::PANEL_SYNC);
     update(level);
     if level.is_none() && DISPLAYS.with_borrow(|d| !d.scanning) {
         recover_display()
@@ -234,13 +251,7 @@ unsafe fn finish_display() {
         return;
     };
     let scan = matches!(response, Response::Discovered(_));
-    let confirm = matches!(
-        response,
-        Response::Sample {
-            check_minimum: true,
-            ..
-        }
-    );
+    let confirm = matches!(response, Response::Sample { check_minimum: true, .. });
     if !DISPLAYS.with_borrow_mut(|d| d.apply_result(response)) {
         return;
     }
@@ -258,17 +269,17 @@ unsafe fn finish_display() {
         return;
     }
     let mut level = DISPLAYS.with_borrow(|d| d.external_level());
-    let adjustment = DISPLAYS.with_borrow_mut(|d| d.take_adjustment());
-    if adjustment != 0 && ui().active && GetTickCount64().saturating_sub(ui().scroll.last) <= 1500 {
-        if let Some(actual) = level {
-            let target = (actual + adjustment).clamp(0, 100);
-            if actual != target
-                || (adjustment < 0
-                    && actual == 0
-                    && DISPLAYS.with_borrow(|d| d.rounded_above_min()))
-            {
-                level = DISPLAYS.with_borrow_mut(|d| d.write(actual, target));
-            }
+    // Consume the preview once, including when the user left or the read failed.
+    let pending = DISPLAYS.with_borrow_mut(|d| d.take_steps());
+    if let (Some(actual), Some(steps)) = (level, pending) {
+        let target = steps.apply(actual);
+        let finish_down =
+            steps.last_step_down && target == 0 && DISPLAYS.with_borrow(|d| d.rounded_above_min());
+        if ui().active
+            && GetTickCount64().saturating_sub(ui().scroll.last) <= STEP_LIFETIME_MS
+            && (actual != target || finish_down)
+        {
+            level = DISPLAYS.with_borrow_mut(|d| d.write(actual, target));
         }
     }
     update(level);
@@ -283,7 +294,7 @@ unsafe fn finish_display() {
         && inside()
         && DISPLAYS.with_borrow(|d| d.at_min())
     {
-        popup(1, false)
+        popup(MenuPage::Sleep, false)
     }
 }
 unsafe fn release_unused_heap_pages() {
@@ -300,25 +311,31 @@ unsafe fn release_unused_heap_pages() {
 }
 unsafe fn idle() {
     if !ui().test {
-        SetTimer(ui().owner, 6, 30000, None);
+        SetTimer(ui().owner, timer::IDLE, 30000, None);
     }
+}
+unsafe fn notice(message: *const u16) {
+    MessageBoxW(ui().owner, message, NAME, MB_OK);
+}
+unsafe fn launch(target: *const u16, args: *const u16, show: i32) {
+    ShellExecuteW(null_mut(), w!("open"), target, args, null(), show);
 }
 unsafe fn power(action: usize) {
     if ui().test {
         return;
     }
-    if action == 50 {
+    if action == command::SLEEP {
         type Suspend = unsafe extern "system" fn(bool, bool, bool) -> bool;
         let slept = Library::open(w!("PowrProf.dll")).is_some_and(|dll| {
             dll.get::<Suspend>(c"SetSuspendState")
                 .is_some_and(|suspend| suspend(false, false, false))
         });
         if !slept {
-            MessageBoxW(ui().owner, w!("Sleep is unavailable."), NAME, MB_OK);
+            notice(w!("Sleep is unavailable."));
         }
         return;
     }
-    let restart = action == 52;
+    let restart = action == command::RESTART;
     if MessageBoxW(
         ui().owner,
         if restart {
@@ -336,34 +353,16 @@ unsafe fn power(action: usize) {
             return;
         }
         let path = wide(&format!("{}\\shutdown.exe", string(&dir)));
-        ShellExecuteW(
-            null_mut(),
-            w!("open"),
-            path.as_ptr(),
-            if restart {
-                w!("/r /t 0")
-            } else {
-                w!("/s /t 0")
-            },
-            null(),
-            SW_HIDE,
-        );
+        let args = if restart { w!("/r /t 0") } else { w!("/s /t 0") };
+        launch(path.as_ptr(), args, SW_HIDE);
     }
 }
 unsafe fn settings() {
     leave();
-    ShellExecuteW(
-        null_mut(),
-        w!("open"),
-        w!("ms-settings:display"),
-        null(),
-        null(),
-        SW_SHOWNORMAL,
-    );
+    launch(w!("ms-settings:display"), null(), SW_SHOWNORMAL);
 }
 unsafe fn wheel(d: i32) {
-    let state = ui();
-    if !state.test && !inside() {
+    if !ui().test && !inside() {
         return;
     }
     if d > 0 {
@@ -385,7 +384,7 @@ unsafe fn wheel(d: i32) {
     // An external control may have changed the monitor since the last hover.
     // Preview signed steps, then rebase them on the in-flight hardware sample.
     if DISPLAYS.with_borrow(|d| d.read_pending()) {
-        if t.saturating_sub(state.scroll.last) > 1500 {
+        if t.saturating_sub(state.scroll.last) > STEP_LIFETIME_MS {
             DISPLAYS.with_borrow_mut(|d| d.cancel_steps());
         }
         let change = edit(|u| u.scroll.ticks(d, t) * u.step);
@@ -419,7 +418,7 @@ unsafe fn wheel(d: i32) {
         } else {
             read_level();
             if ui().level == 0 {
-                popup(1, false)
+                popup(MenuPage::Sleep, false)
             }
         }
         return;
@@ -438,27 +437,14 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize
     }
     if h == u.pad {
         match msg {
-            0x2a3 if u.active => {
-                if !inside() {
-                    leave()
-                }
-                return 0;
-            }
+            0x2a3 if u.active && !inside() => leave(),
             WM_MOUSEACTIVATE => return MA_NOACTIVATE as isize,
-            WM_RBUTTONUP => {
-                popup(0, false);
-                return 0;
-            }
-            WM_LBUTTONUP => {
-                settings();
-                return 0;
-            }
-            WM_MOUSEWHEEL if u.active => {
-                wheel((wp >> 16) as i16 as i32);
-                return 0;
-            }
-            _ => {}
+            WM_LBUTTONDBLCLK => popup(MenuPage::Sleep, false),
+            WM_RBUTTONUP => popup(MenuPage::Settings, false),
+            WM_MOUSEWHEEL | WM_POINTERWHEEL if u.active => wheel((wp >> 16) as i16 as i32),
+            _ => return DefWindowProcW(h, msg, wp, lp),
         }
+        return 0;
     }
     if h == u.owner {
         if msg == u.shell_msg && msg != 0 {
@@ -467,70 +453,65 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize
             return 0;
         }
         match msg {
-            DISPLAY_DONE => {
-                finish_display();
-                return 0;
-            }
-            WM_INITMENUPOPUP => {
-                open_picker(wp as HMENU);
-                return 0;
-            }
+            DISPLAY_DONE => finish_display(),
+            WM_INITMENUPOPUP => open_picker(wp as HMENU),
             TRAY => {
                 match lp as u32 & 0xffff {
                     WM_MOUSEMOVE | NIN_POPUPOPEN => hover(),
-                    WM_LBUTTONUP => settings(),
-                    WM_RBUTTONUP => popup(0, false),
-                    WM_CONTEXTMENU => popup(0, wp as u32 == u32::MAX),
-                    NIN_SELECT | 0x401 => popup(0, true),
+                    WM_LBUTTONDBLCLK => popup(MenuPage::Sleep, false),
+                    WM_RBUTTONUP => popup(MenuPage::Settings, false),
+                    WM_CONTEXTMENU => popup(MenuPage::Settings, wp as u32 == u32::MAX),
+                    0x401 => popup(MenuPage::Settings, true), // NIN_KEYSELECT
                     _ => {}
                 }
-                return 0;
             }
-            WM_TIMER => {
-                match wp {
-                    1 if u.active => {
-                        if cursor().is_none_or(|p| {
-                            PtInRect(&u.rect, p) == 0 || WindowFromPoint(p) != u.pad
-                        }) || area().map(rect_tuple) != Some(rect_tuple(u.rect))
-                        {
-                            leave()
-                        } else if !u.relaxed_hover {
-                            SetTimer(h, 1, 1200, None);
+            WM_TIMER => match wp {
+                timer::HOVER if u.active => {
+                    if cursor()
+                        .is_none_or(|p| PtInRect(&u.rect, p) == 0 || WindowFromPoint(p) != u.pad)
+                        || area().map(rect_tuple) != Some(rect_tuple(u.rect))
+                    {
+                        leave()
+                    } else if !u.relaxed_hover {
+                        if SetTimer(h, timer::HOVER, 1200, None) == 0 {
+                            leave();
+                        } else {
                             edit(|u| u.relaxed_hover = true);
                         }
                     }
-                    2 => add_tray(),
-                    3 if !u.menu => {
-                        KillTimer(h, 3);
-                        leave();
-                        detect();
-                        flux::schedule();
-                        idle()
-                    }
-                    9 if u.recovery_queued && !u.menu => {
-                        KillTimer(h, 9);
-                        edit(|u| u.recovery_queued = false);
-                        DISPLAYS.with_borrow_mut(|d| d.refresh_panel());
-                        discover_external();
-                    }
-                    8 => {
-                        KillTimer(h, 8);
-                        if u.panel_dirty && DISPLAYS.with_borrow(|d| d.selected.is_none()) {
-                            read_level();
-                        }
-                    }
-                    5 => flux::schedule(),
-                    6 => {
-                        KillTimer(h, 6);
-                        if !u.active && !u.menu {
-                            release_unused_heap_pages();
-                            SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
-                        }
-                    }
-                    _ => {}
                 }
-                return 0;
-            }
+                timer::TRAY_RETRY => add_tray(),
+                timer::TOPOLOGY if !u.menu => {
+                    KillTimer(h, timer::TOPOLOGY);
+                    leave();
+                    detect();
+                    flux::schedule();
+                    idle()
+                }
+                timer::DISPLAY_RETRY if u.recovery_queued && !u.menu => {
+                    KillTimer(h, timer::DISPLAY_RETRY);
+                    edit(|u| u.recovery_queued = false);
+                    DISPLAYS.with_borrow_mut(|d| d.refresh_panel());
+                    discover_external();
+                }
+                // Ignore delayed notifications from our own writes. Read the actual
+                // panel once the gesture settles in case a hardware key also fired.
+                timer::PANEL_SYNC => {
+                    KillTimer(h, timer::PANEL_SYNC);
+                    if u.panel_dirty && DISPLAYS.with_borrow(|d| d.selected.is_none()) {
+                        read_level();
+                    }
+                }
+                timer::FLUX => flux::schedule(),
+                timer::IDLE => {
+                    KillTimer(h, timer::IDLE);
+                    if !u.active && !u.menu {
+                        release_unused_heap_pages();
+                        SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+                    }
+                }
+                _ => {}
+            },
             WM_POWERBROADCAST => {
                 if wp == PBT_POWERSETTINGCHANGE as usize && lp != 0 {
                     let n = &*(lp as *const POWERBROADCAST_SETTING);
@@ -544,26 +525,26 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize
                         if u.active && GetTickCount64().saturating_sub(u.scroll.last) <= 500 {
                             if i32::from(n.Data[0]) != u.level {
                                 edit(|u| u.panel_dirty = true);
-                                SetTimer(h, 8, 500, None);
+                                SetTimer(h, timer::PANEL_SYNC, 500, None);
                             }
                         } else {
                             update(Some(i32::from(n.Data[0])));
                         }
                     }
                 }
+                if wp == PBT_APMSUSPEND as usize || wp == PBT_APMRESUMEAUTOMATIC as usize {
+                    DISPLAYS.with_borrow_mut(|d| d.release_panel());
+                }
                 if wp == PBT_APMRESUMEAUTOMATIC as usize {
-                    SetTimer(h, 3, 500, None);
+                    SetTimer(h, timer::TOPOLOGY, 500, None);
                 }
                 return 1;
             }
-            WM_TIMECHANGE => {
-                flux::schedule();
-                return 0;
-            }
+            WM_TIMECHANGE => flux::schedule(),
             WM_DISPLAYCHANGE => {
                 leave();
-                SetTimer(h, 3, 900, None);
-                return 0;
+                DISPLAYS.with_borrow_mut(|d| d.release_panel());
+                SetTimer(h, timer::TOPOLOGY, 900, None);
             }
             WM_CLOSE | WM_ENDSESSION => {
                 if msg == WM_CLOSE || wp != 0 {
@@ -573,10 +554,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize
                     flux::apply(0);
                     PostQuitMessage(0)
                 }
-                return 0;
             }
-            _ => {}
+            _ => return DefWindowProcW(h, msg, wp, lp),
         }
+        return 0;
     }
     DefWindowProcW(h, msg, wp, lp)
 }
@@ -597,9 +578,7 @@ unsafe fn window(extra: u32, title: *const u16) -> HWND {
     )
 }
 unsafe fn run() -> i32 {
-    let cmd = std::env::args_os()
-        .nth(1)
-        .and_then(|a| a.into_string().ok());
+    let cmd = std::env::args_os().nth(1).and_then(|a| a.into_string().ok());
     if cmd.as_deref() == Some("--displays") {
         DISPLAYS.with_borrow_mut(|d| {
             d.init(true);
@@ -621,11 +600,7 @@ unsafe fn run() -> i32 {
     let singleton = CreateMutexW(
         null(),
         0,
-        if test {
-            w!(r"Local\BWTestWindow")
-        } else {
-            w!(r"Local\BrightWheelDesktop")
-        },
+        if test { w!(r"Local\BWTestWindow") } else { w!(r"Local\BrightWheelDesktop") },
     );
     if singleton.is_null() {
         return 1;
@@ -636,6 +611,7 @@ unsafe fn run() -> i32 {
     }
     let inst = GetModuleHandleW(null());
     let wc = WNDCLASSW {
+        style: CS_DBLCLKS,
         lpfnWndProc: Some(proc),
         hInstance: inst,
         hCursor: LoadCursorW(null_mut(), IDC_ARROW),
@@ -665,11 +641,7 @@ unsafe fn run() -> i32 {
         u.test = test;
         u.icons = icons;
         u.shell_msg = shell_msg;
-        u.step = if [1, 2, 5, 10].contains(&pref) {
-            pref
-        } else {
-            5
-        };
+        u.step = if [1, 2, 5, 10].contains(&pref) { pref } else { 5 };
     });
     if !DISPLAYS.with_borrow_mut(|d| d.init(test)) {
         recover_display();
@@ -682,7 +654,7 @@ unsafe fn run() -> i32 {
         edit(|u| u.flux = read_pref(w!("Flux"), 0) == 1);
         add_tray();
         flux::schedule();
-        SetTimer(owner, 6, 8000, None);
+        SetTimer(owner, timer::IDLE, 8000, None);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
@@ -731,43 +703,33 @@ unsafe fn self_test() -> i32 {
         sign = -sign;
         expected = DISPLAYS.with_borrow_mut(|d| d.diagnostic_target(orig, 5 * sign));
     }
-    SendMessageW(
-        ui().pad,
-        WM_MOUSEWHEEL,
-        ((sign * 120) as u16 as usize) << 16,
-        0,
-    );
+    SendMessageW(ui().pad, WM_MOUSEWHEEL, ((sign * 120) as u16 as usize) << 16, 0);
     Sleep(300);
     let after = DISPLAYS.with_borrow_mut(|d| d.read());
     let expected_return =
         after.and_then(|n| DISPLAYS.with_borrow_mut(|d| d.diagnostic_target(n, -5 * sign)));
     update(after);
     for _ in 0..4 {
-        SendMessageW(
-            ui().pad,
-            WM_MOUSEWHEEL,
-            ((-sign * 30) as u16 as usize) << 16,
-            0,
-        );
+        SendMessageW(ui().pad, WM_MOUSEWHEEL, ((-sign * 30) as u16 as usize) << 16, 0);
     }
     Sleep(300);
     let reversed = DISPLAYS.with_borrow_mut(|d| d.read());
     let restored = DISPLAYS.with_borrow_mut(|d| d.restore(orig, original_raw));
-    let menu = build_menu(0);
-    let short = build_menu(1);
-    let more = build_menu(2);
+    let menu = build_menu(MenuPage::Settings);
+    let short = build_menu(MenuPage::Sleep);
+    let more = build_menu(MenuPage::More);
     let displays = GetSubMenu(menu, 2);
-    let menu_ok = GetMenuItemID(menu, 0) == 22
-        && GetMenuItemID(menu, 1) == 21
+    let menu_ok = GetMenuItemID(menu, 0) == command::EXIT as u32
+        && GetMenuItemID(menu, 1) == command::SETTINGS as u32
         && !displays.is_null()
-        && GetMenuState(displays, 25, MF_BYCOMMAND) != u32::MAX
-        && GetMenuItemID(menu, 10) == 20
-        && GetMenuItemID(menu, 11) == 23
-        && GetMenuItemID(short, 0) == 51
-        && GetMenuItemID(short, 1) == 50
-        && GetMenuItemID(more, 0) == 52
-        && GetMenuItemID(more, 1) == 53
-        && GetMenuItemID(more, 2) == 50;
+        && GetMenuState(displays, command::RESCAN as u32, MF_BYCOMMAND) != u32::MAX
+        && GetMenuItemID(menu, 10) == command::STARTUP as u32
+        && GetMenuItemID(menu, 11) == command::FLUX as u32
+        && GetMenuItemID(short, 0) == command::MORE as u32
+        && GetMenuItemID(short, 1) == command::SLEEP as u32
+        && GetMenuItemID(more, 0) == command::RESTART as u32
+        && GetMenuItemID(more, 1) == command::SHUT_DOWN as u32
+        && GetMenuItemID(more, 2) == command::SLEEP as u32;
     DestroyMenu(short);
     DestroyMenu(more);
     DestroyMenu(menu);

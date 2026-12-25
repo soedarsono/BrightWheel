@@ -134,7 +134,7 @@ int main() {
     assert(a.take());
     for (int i = 0; i < 1000; i++) {
         assert(prepareChoices() && rowArena.used == 12);
-        assert(rowArena.slots[0].id == 22 && rowArena.slots[2].id == openList);
+        assert(rowArena.slots[0].id == 22 && rowArena.slots[2].id == MenuId::displayPicker);
         assert(rowArena.slots[7].id == 5 && (rowArena.slots[7].state & MF_CHECKED));
         assert(rowArena.slots[11].id == 23);
         rowArena.reset();

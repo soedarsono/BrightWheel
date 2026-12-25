@@ -6,11 +6,11 @@ struct LitePopup {
     bool picker = false;
     RECT icon;
     int dpi, hot = -1, down = -1, result = 0, scrollTop = 0;
+    int pickerOrigin = -1;
     bool done = false;
     int units(int n) const { return MulDiv(n, dpi, 96); }
-    bool sub() const { return picker; }
     int count() const {
-        return picker ? 2 + int(internalAvailable) + int(externalCount) : int(rowArena.used);
+        return picker ? displayChoiceCount() : int(rowArena.used);
     }
     Choice choice(int i) const { return picker ? displayChoice(i) : rowArena.slots[i]; }
     int flags(int i) const { return int(choice(i).state); }
@@ -32,15 +32,19 @@ struct LitePopup {
         }
         return -1;
     }
+    int rowTop(int index) const {
+        int y = units(4);
+        for (int i = 0; i < index; ++i)
+            y += rowHeight(i);
+        return y;
+    }
     void setHot(int i) {
         if (hot == i)
             return;
         const int oldHot = hot, oldScroll = scrollTop;
         hot = i;
         if (hot >= 0) {
-            int y = units(4);
-            for (int j = 0; j < hot; ++j)
-                y += rowHeight(j);
+            int y = rowTop(hot);
             RECT r;
             GetClientRect(h, &r);
             if (y < scrollTop)
@@ -61,9 +65,7 @@ struct LitePopup {
         RECT rect;
         if (!GetClientRect(h, &rect))
             return;
-        rect.top = units(4) - scrollTop;
-        for (int i = 0; i < row; i++)
-            rect.top += rowHeight(i);
+        rect.top = rowTop(row) - scrollTop;
         rect.bottom = rect.top + rowHeight(row);
         InvalidateRect(h, &rect, FALSE);
     }
@@ -74,13 +76,11 @@ struct LitePopup {
             return;
         }
         RECT work = mi.rcWork;
-        int width = units(powerPage ? 130 : sub() ? 264 : 202), height = units(8);
+        int width = units(powerPage ? 130 : picker ? 264 : 202), height = units(8);
         for (int i = 0; i < count(); ++i)
             height += rowHeight(i);
-        if (height > work.bottom - work.top)
-            height = work.bottom - work.top;
-        if (width > work.right - work.left)
-            width = work.right - work.left;
+        height = clamp(height, 1, work.bottom - work.top);
+        width = clamp(width, 1, work.right - work.left);
         int x = clamp((icon.left + icon.right - width) / 2, work.left, work.right - width);
         int y = icon.top - height - 2;
         if (y < work.top)
@@ -94,23 +94,20 @@ struct LitePopup {
     void activate(int i) {
         if (!allowed(i))
             return;
-        if (sub() && !i) {
-            picker = false;
+        const UINT command = choice(i).id;
+        if (command == MenuId::displayPicker || (picker && !i)) {
+            picker = command == MenuId::displayPicker;
+            if (picker) {
+                pickerOrigin = i;
+                if (!displaysKnown && !discoveryPending)
+                    discoverDisplays();
+            }
             layout();
-            setHot(2);
-            return;
-        }
-        if (choice(i).id == openList) {
-            if (!displaysKnown && !discoveryPending)
-                discoverDisplays();
-            picker = true;
-            layout();
-            setHot(0);
-            return;
-        }
-        result = int(choice(i).id);
-        if (result > 0)
+            setHot(picker ? 0 : pickerOrigin);
+        } else if (command) {
+            result = int(command);
             done = true;
+        }
     }
     void key(int vk) {
         keyboardMenu = GetCursorPos(&keyboardPointer) != 0;
@@ -119,7 +116,7 @@ struct LitePopup {
         case VK_ESCAPE:
         case VK_LEFT:
         case VK_BACK:
-            if (sub())
+            if (picker)
                 activate(0);
             else
                 done = true;
@@ -129,7 +126,7 @@ struct LitePopup {
             activate(hot);
             break;
         case VK_RIGHT:
-            if (!sub() && allowed(hot) && choice(hot).id == openList)
+            if (!picker && allowed(hot) && choice(hot).id == MenuId::displayPicker)
                 activate(hot);
             break;
         case VK_UP:
@@ -173,30 +170,15 @@ struct LitePopup {
                 y = bottom;
                 continue;
             }
-            int state = flags(i);
-            if (state & MF_SEPARATOR) {
+            Choice row = choice(i);
+            if (row.state & MF_SEPARATOR) {
                 int line = (y + bottom) / 2;
                 RECT rc = {units(10), line, bounds.right - units(10), line + 1};
                 FillRect(dc, &rc, GetSysColorBrush(COLOR_3DSHADOW));
-            } else if (sub() && !i) {
-                RECT rc = {units(3), y, bounds.right - units(3), bottom};
-                auto font = menuFont.forDpi(13, dpi);
-                auto old = SelectObject(dc, font);
-                SetBkColor(dc, GetSysColor(!hot ? COLOR_HIGHLIGHT : COLOR_MENU));
-                SetTextColor(dc, GetSysColor(!hot ? COLOR_HIGHLIGHTTEXT : COLOR_MENUTEXT));
-                drawLabel(dc, units(14), (bottom + y - menuFont.line(dc)) / 2, ETO_OPAQUE | ETO_CLIPPED,
-                          &rc, L"<   Back", 8, nullptr);
-                SelectObject(dc, old);
             } else {
-                DRAWITEMSTRUCT row = {};
-                row.CtlType = ODT_MENU;
-                row.hDC = dc;
-                row.itemData = rowTag | (ULONG_PTR(dpi) << 32) | WORD(i - int(sub()));
-                row.itemState = (state & MF_CHECKED ? ODS_CHECKED : 0) |
-                                (state & MF_GRAYED ? ODS_GRAYED : 0) | (i == hot ? ODS_SELECTED : 0);
-                row.rcItem = {units(3), y, bounds.right - units(3), bottom};
-                drawMenu(&row, choice(i).label);
-                if (!sub() && choice(i).id == openList) {
+                RECT rc = {units(3), y, bounds.right - units(3), bottom};
+                drawMenu(dc, rc, dpi, row, i == hot, picker && !i);
+                if (row.id == MenuId::displayPicker) {
                     int x = bounds.right - units(15), cy = (y + bottom) / 2, u = units(3);
                     POINT arrow[] = {{x - u, cy - u}, {x, cy}, {x - u, cy + u}};
                     auto pen = CreatePen(PS_SOLID, units(1),
@@ -214,7 +196,7 @@ struct LitePopup {
 };
 LitePopup* liteActive = nullptr;
 void liteRefresh() {
-    if (liteActive && liteActive->sub())
+    if (liteActive && liteActive->picker)
         liteActive->layout();
 }
 LRESULT CALLBACK liteProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
@@ -227,6 +209,7 @@ LRESULT CALLBACK liteProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     if (!p || p->h != h)
         return DefWindowProcW(h, msg, wp, lp);
     POINT pt = {short(LOWORD(lp)), short(HIWORD(lp))};
+    msg = wheelMessage(msg, lp);
     switch (msg) {
     case WM_TIMER:
         p->watch();
@@ -258,12 +241,13 @@ LRESULT CALLBACK liteProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MOUSEWHEEL:
     case WM_MOUSEHWHEEL: {
         int delta = GET_WHEEL_DELTA_WPARAM(wp);
-        if (keepPowerMenu(msg, delta))
-            return 0;
         POINT at = {};
-        if (powerPage && GetCursorPos(&at) && PtInRect(&p->icon, at))
+        if (msg == WM_MOUSEWHEEL && GetCursorPos(&at) && PtInRect(&p->icon, at))
             resumeWheel = delta;
         p->done = true;
+        // A synchronous wheel message can run inside GetMessage. Wake the menu loop.
+        if (InSendMessage())
+            PostMessageW(h, WM_NULL, 0, 0);
         return 0;
     }
     case WM_RBUTTONUP:
@@ -293,25 +277,20 @@ void initLite(RECT anchor) {
             CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"BrightWheel settings", WS_POPUP,
                             anchor.left, anchor.top, 0, 0, owner, nullptr, wc.hInstance, nullptr);
 }
-int liteTrack(RECT anchor, int page = 0) {
-    if (!prepareChoices(page)) {
+int liteTrack(RECT anchor, MenuPage page = MenuPage::Settings) {
+    if (!liteWindow)
+        initLite(anchor);
+    if (!liteWindow || !prepareChoices(page)) {
         rowArena.reset();
         return -1;
     }
     LitePopup view = {};
-    view.icon = anchor;
-    if (!liteWindow)
-        initLite(anchor);
     view.h = liteWindow;
-    if (!view.h) {
-        rowArena.reset();
-        return -1;
-    }
+    view.icon = anchor;
     view.dpi = GetDpiForWindow(pad);
     if (!view.dpi)
         view.dpi = 96;
-    if (page)
-        SetWindowTextW(view.h, L"BrightWheel power");
+    SetWindowTextW(view.h, page != MenuPage::Settings ? L"BrightWheel power" : L"BrightWheel settings");
     liteActive = &view;
     view.layout();
     if (view.done || !SetTimer(view.h, 1, 100, nullptr)) {
@@ -319,14 +298,17 @@ int liteTrack(RECT anchor, int page = 0) {
         view.result = -1;
     }
     if (!view.done) {
+        // Keep the existing wheel target over the icon while the label is hidden.
+        if (pad)
+            showInput(anchor);
         SetForegroundWindow(view.h);
         SetFocus(view.h);
         SetCapture(view.h);
-        if (GetCapture() != view.h && page) {
+        if (GetCapture() != view.h) {
             view.done = true;
             view.result = -1;
         }
-        if (keyboardMenu && !page)
+        if (keyboardMenu && page == MenuPage::Settings)
             view.key(VK_HOME);
     }
     MSG msg;
@@ -343,10 +325,10 @@ int liteTrack(RECT anchor, int page = 0) {
     liteActive = nullptr;
     if (GetCapture() == view.h)
         ReleaseCapture();
+    if (pad)
+        ShowWindow(pad, SW_HIDE);
     KillTimer(view.h, 1);
     ShowWindow(view.h, SW_HIDE);
-    if (page)
-        SetWindowTextW(view.h, L"BrightWheel settings");
     rowArena.reset();
     return view.result;
 }

@@ -166,9 +166,11 @@ bool setColor(int k) {
     return result == ColorResult::Applied || (!k && result == ColorResult::Occupied);
 }
 void endColor() {
-    if (confirmedTint || pendingTint)
+    // A failed reset can be transient. Recheck ownership before one final retry.
+    if ((confirmedTint || pendingTint) && !setColor(0))
         setColor(0);
-    releaseColorApi();
+    if (!releaseColorApi())
+        releaseColorApi();
 }
 int minuteOfDay(const SYSTEMTIME& t) {
     return 60 * t.wHour + t.wMinute;
@@ -193,8 +195,10 @@ bool applyScheduledColor(int k, bool retain = false) {
     return true;
 }
 constexpr UINT fluxTimer = 5;
+bool fluxTimerFailed;
 void schedule() {
     KillTimer(owner, fluxTimer);
+    fluxTimerFailed = false;
     // Read the clock once so a minute boundary cannot skip a tint step.
     SYSTEMTIME t;
     GetLocalTime(&t);
@@ -202,7 +206,7 @@ void schedule() {
     bool success = applyScheduledColor(k, keepSession(flux, m));
     paused = flux && !success;
     if (!success) {
-        SetTimer(owner, fluxTimer, 60000, nullptr);
+        fluxTimerFailed = !SetTimer(owner, fluxTimer, 60000, nullptr);
         return;
     }
     if (!flux)
@@ -210,7 +214,8 @@ void schedule() {
     int delay = 1;
     while (delay < 30 && strength((m + delay) % 1440) == k)
         ++delay;
-    SetTimer(owner, fluxTimer, delay * 60000 - t.wSecond * 1000 - t.wMilliseconds, nullptr);
+    UINT remaining = delay * 60000 - t.wSecond * 1000 - t.wMilliseconds;
+    fluxTimerFailed = !SetTimer(owner, fluxTimer, remaining, nullptr);
 }
 void toggleFlux() {
     DWORD value = !flux;

@@ -19,56 +19,40 @@ struct Registry {
     remove: unsafe extern "system" fn(HKEY, PCWSTR, PCWSTR) -> WIN32_ERROR,
 }
 impl Registry {
+    unsafe fn read_value<T>(&self, path: PCWSTR, key: PCWSTR, kind: u32, value: &mut T) -> bool {
+        let mut bytes = size_of::<T>() as u32;
+        let data = std::ptr::from_mut(value).cast();
+        (self.read)(HKEY_CURRENT_USER, path, key, kind, null_mut(), data, &mut bytes) == 0
+    }
+    unsafe fn write_value<T>(&self, path: PCWSTR, key: PCWSTR, kind: u32, value: &[T]) -> bool {
+        let bytes = size_of_val(value) as u32;
+        (self.write)(HKEY_CURRENT_USER, path, key, kind, value.as_ptr().cast(), bytes) == 0
+    }
+
     unsafe fn open() -> Option<Self> {
-        [
-            w!("api-ms-win-core-registry-l1-1-1.dll"),
-            w!("advapi32.dll"),
-        ]
-        .into_iter()
-        .find_map(|name| {
-            let module = Library::open(name)?;
-            Some(Self {
-                read: module.get(c"RegGetValueW")?,
-                write: module.get(c"RegSetKeyValueW")?,
-                remove: module.get(c"RegDeleteKeyValueW")?,
-                _module: module,
-            })
-        })
+        [w!("api-ms-win-core-registry-l1-1-1.dll"), w!("advapi32.dll")].into_iter().find_map(
+            |name| {
+                let module = Library::open(name)?;
+                Some(Self {
+                    read: module.get(c"RegGetValueW")?,
+                    write: module.get(c"RegSetKeyValueW")?,
+                    remove: module.get(c"RegDeleteKeyValueW")?,
+                    _module: module,
+                })
+            },
+        )
     }
 }
 pub(super) unsafe fn read_pref(key: *const u16, default: u32) -> u32 {
-    let Some(api) = Registry::open() else {
-        return default;
-    };
-    let mut n = 4;
-    let mut v = 0u32;
-    if (api.read)(
-        HKEY_CURRENT_USER,
-        PREF,
-        key,
-        RRF_RT_REG_DWORD,
-        null_mut(),
-        (&mut v as *mut u32).cast(),
-        &mut n,
-    ) == 0
-    {
-        v
+    let mut value = 0u32;
+    if Registry::open().is_some_and(|api| api.read_value(PREF, key, RRF_RT_REG_DWORD, &mut value)) {
+        value
     } else {
         default
     }
 }
-pub(super) unsafe fn save(key: *const u16, v: u32) -> bool {
-    let Some(api) = Registry::open() else {
-        return false;
-    };
-    (api.write)(
-        HKEY_CURRENT_USER,
-        PREF,
-        key,
-        REG_DWORD,
-        (&v as *const u32).cast(),
-        4,
-    ) == 0
+pub(super) unsafe fn save(key: PCWSTR, v: u32) -> bool {
+    Registry::open().is_some_and(|api| api.write_value(PREF, key, REG_DWORD, &[v]))
 }
 unsafe fn startup_command() -> Option<([u16; 263], usize)> {
     let mut cmd = [0u16; 263];
@@ -89,17 +73,7 @@ unsafe fn matches_startup(api: &Registry) -> bool {
         return false;
     };
     let mut registered = [0u16; 263];
-    let mut bytes = size_of_val(&registered) as u32;
-    if (api.read)(
-        HKEY_CURRENT_USER,
-        RUN,
-        NAME,
-        RRF_RT_REG_SZ,
-        null_mut(),
-        registered.as_mut_ptr().cast(),
-        &mut bytes,
-    ) != 0
-    {
+    if !api.read_value(RUN, NAME, RRF_RT_REG_SZ, &mut registered) {
         return false;
     }
     let command = if registered[0] == 34 {
@@ -112,35 +86,15 @@ unsafe fn matches_startup(api: &Registry) -> bool {
 }
 pub(super) unsafe fn toggle_start() {
     let Some(api) = Registry::open() else {
-        MessageBoxW(
-            ui().owner,
-            w!("Could not access startup settings."),
-            NAME,
-            MB_OK,
-        );
-        return;
+        return notice(w!("Could not access startup settings."));
     };
-    let err = if matches_startup(&api) {
-        (api.remove)(HKEY_CURRENT_USER, RUN, NAME)
-    } else if let Some((cmd, n)) = startup_command() {
-        (api.write)(
-            HKEY_CURRENT_USER,
-            RUN,
-            NAME,
-            REG_SZ,
-            cmd.as_ptr().cast(),
-            (n * 2) as u32,
-        )
+    let ok = if matches_startup(&api) {
+        (api.remove)(HKEY_CURRENT_USER, RUN, NAME) == 0
     } else {
-        ERROR_BAD_PATHNAME
+        startup_command().is_some_and(|(cmd, n)| api.write_value(RUN, NAME, REG_SZ, &cmd[..n]))
     };
-    if err != 0 {
-        MessageBoxW(
-            ui().owner,
-            w!("Could not change startup settings."),
-            NAME,
-            MB_OK,
-        );
+    if !ok {
+        notice(w!("Could not change startup settings."));
     }
 }
 

@@ -8,16 +8,8 @@ type Lens = unsafe extern "system" fn(HWND, u32, u32, *mut c_void) -> i32;
 type Switch = unsafe extern "system" fn() -> i32;
 
 enum Calls {
-    User32 {
-        control: Control,
-        lens: Lens,
-        attached: bool,
-    },
-    Magnification {
-        _module: Library,
-        start: Switch,
-        stop: Switch,
-    },
+    User32 { control: Control, lens: Lens, attached: bool },
+    Magnification { _module: Library, start: Switch, stop: Switch },
 }
 
 pub(super) struct Native {
@@ -37,18 +29,13 @@ fn supported(data: &[u8]) -> bool {
     if size < size_of::<VS_FIXEDFILEINFO>() || header[4..6] != [0; 2] {
         return false;
     }
-    for (word, &byte) in header[6..38].chunks_exact(2).zip(b"VS_VERSION_INFO\0") {
-        if word != [byte, 0] {
-            return false;
-        }
+    const KEY: &[u8] = b"VS_VERSION_INFO\0";
+    let (words, _) = header[6..38].as_chunks::<2>();
+    if !words.iter().copied().eq(KEY.iter().map(|&byte| [byte, 0])) {
+        return false;
     }
     // The length check covers all fields. The file info contains only integers.
-    let info = unsafe {
-        header[40..]
-            .as_ptr()
-            .cast::<VS_FIXEDFILEINFO>()
-            .read_unaligned()
-    };
+    let info = unsafe { header[40..].as_ptr().cast::<VS_FIXEDFILEINFO>().read_unaligned() };
     info.dwSignature == VS_FFI_SIGNATURE as u32
         && info.dwFileVersionMS == 10 << 16
         && info.dwFileVersionLS == (26100 << 16) | 10248
@@ -118,21 +105,11 @@ impl Session for Native {
 
     fn start(&mut self) -> bool {
         if self.started {
-            return !matches!(
-                self.calls,
-                Calls::User32 {
-                    attached: false,
-                    ..
-                }
-            );
+            return !matches!(self.calls, Calls::User32 { attached: false, .. });
         }
         unsafe {
             match &mut self.calls {
-                Calls::User32 {
-                    control,
-                    lens,
-                    attached,
-                } => {
+                Calls::User32 { control, lens, attached } => {
                     self.started = control(0, null_mut()) != 0;
                     *attached = self.started && lens(HWND_MESSAGE, 0, 0, null_mut()) != 0;
                     *attached
@@ -152,11 +129,7 @@ impl Session for Native {
         // If either teardown step fails, retry only the unfinished work.
         unsafe {
             self.started = match &mut self.calls {
-                Calls::User32 {
-                    control,
-                    lens,
-                    attached,
-                } => {
+                Calls::User32 { control, lens, attached } => {
                     if *attached && lens(HWND_MESSAGE, 1, 0, null_mut()) == 0 {
                         return false;
                     }
@@ -183,8 +156,8 @@ impl Session for Native {
 fn exact_version_only() {
     let mut data = [0u8; 40 + size_of::<VS_FIXEDFILEINFO>()];
     data[2] = size_of::<VS_FIXEDFILEINFO>() as u8;
-    for (word, byte) in data[6..38].chunks_exact_mut(2).zip(b"VS_VERSION_INFO\0") {
-        word[0] = *byte;
+    for (i, &byte) in b"VS_VERSION_INFO\0".iter().enumerate() {
+        data[6 + 2 * i] = byte;
     }
     data[40..44].copy_from_slice(&VS_FFI_SIGNATURE.to_le_bytes());
     data[44..48].copy_from_slice(&0x00010000u32.to_le_bytes()); // dwStrucVersion

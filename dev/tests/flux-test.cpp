@@ -9,7 +9,7 @@
 
 static MAGCOLOREFFECT screen;
 static int localReads, localWrites, standardReads, standardWrites, standardStarts, localStops;
-static int badRead;
+static int badRead, failStandardWrites;
 static bool reject, ignoreWrite, holdSession, blockStart, foreignOnClose;
 static BOOL WINAPI readLocal(MAGCOLOREFFECT* out) {
     if (++localReads == badRead)
@@ -45,6 +45,8 @@ static BOOL WINAPI readStandard(MAGCOLOREFFECT* out) {
 }
 static BOOL WINAPI writeStandard(MAGCOLOREFFECT* in) {
     ++standardWrites;
+    if (standardWrites <= failStandardWrites)
+        return FALSE;
     screen = *in;
     return TRUE;
 }
@@ -137,6 +139,13 @@ int main() {
     assert(!setColor(480) && !confirmedTint && !pendingTint && user32Disabled);
     endColor();
     assert(screen.transform[0][0] == 0.3f && !standardWrites);
+    reset();
+    assert(setColor(500));
+    reject = true;
+    failStandardWrites = 1;
+    endColor();
+    assert(standardWrites == 2 && !initialized && equalColor(screen, neutral()));
+
     puts("PASS: Flux handoff, stale and failed reads, rejected writes, cleanup retries and competing "
          "filters");
 }

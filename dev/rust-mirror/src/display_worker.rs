@@ -14,11 +14,7 @@ pub(super) enum Request {
 
 pub(super) enum Response {
     Discovered(Vec<Snapshot>),
-    Sample {
-        index: usize,
-        reading: Option<Reading>,
-        check_minimum: bool,
-    },
+    Sample { index: usize, reading: Option<Reading>, check_minimum: bool },
 }
 
 impl Request {
@@ -31,11 +27,7 @@ impl Request {
             Self::Write(_, raw) => devices.write(index, raw).or_else(|| devices.read(index)),
             _ => devices.read(index),
         };
-        Response::Sample {
-            index,
-            reading,
-            check_minimum: matches!(self, Self::ConfirmMinimum(_)),
-        }
+        Response::Sample { index, reading, check_minimum: matches!(self, Self::ConfirmMinimum(_)) }
     }
 }
 
@@ -72,9 +64,12 @@ impl Worker {
             let mut state = shared.lock().unwrap();
             let mut devices = std::mem::take(&mut state.devices);
             while let Some(request) = state.pending.take() {
+                // Keep the handles, release the lock. The UI can now replace the
+                // pending target even if this driver call takes hundreds of ms.
                 drop(state);
                 let result = request.execute(&mut devices);
                 state = shared.lock().unwrap();
+                // A newer target supersedes this result. A display switch cancels it.
                 if state.pending.is_none() && state.publish {
                     state.response = Some(result);
                 }
@@ -128,20 +123,12 @@ impl Worker {
 
     #[cfg(test)]
     pub(super) fn has_response(&self) -> bool {
-        self.state
-            .as_ref()
-            .is_some_and(|state| state.lock().unwrap().response.is_some())
+        self.state.as_ref().is_some_and(|state| state.lock().unwrap().response.is_some())
     }
 
     #[cfg(test)]
     pub(super) fn fake(devices: Inventory) -> Self {
-        let state = State {
-            devices,
-            ..Default::default()
-        };
-        Self {
-            state: Some(Arc::new(Mutex::new(state))),
-            thread: None,
-        }
+        let state = State { devices, ..Default::default() };
+        Self { state: Some(Arc::new(Mutex::new(state))), thread: None }
     }
 }

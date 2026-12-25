@@ -3,115 +3,11 @@
 
 #include "monitor-worker.h"
 #include "arena.h"
+#include <utility>
 
-// Some laptop panels reject intermediate percentages. Cache the short list
-// on the first write and reset it on resume or a display topology change.
-struct PanelLevels {
-    // Each percentage from 0 through 100 needs a single bit.
-    DWORD supported[4] = {};
-    bool queried = false, any = false;
-    void include(unsigned percent) {
-        if (percent > 100)
-            return;
-        supported[percent / 32] |= DWORD(1) << (percent % 32);
-        any = true;
-    }
-    bool supports(unsigned percent) const {
-        return percent <= 100 && (supported[percent / 32] & (DWORD(1) << (percent % 32))) != 0;
-    }
+constexpr UINT displayRetryTimer = 9;
 
-    void query(HANDLE lcd) {
-        if (queried)
-            return;
-        BYTE levels[256] = {};
-        DWORD length = 0;
-        queried = true;
-        if (!DeviceIoControl(lcd, IOCTL_VIDEO_QUERY_SUPPORTED_BRIGHTNESS, nullptr, 0, levels,
-                             sizeof levels, &length, nullptr))
-            return;
-        for (DWORD i = 0; i < length && i < sizeof levels; i++)
-            include(levels[i]);
-    }
-
-    int target(int current, int requested) const {
-        if (current < 0 || current > 100 || requested < 0 || requested > 100)
-            return -1;
-        if (!any || supports(requested) || current == requested)
-            return requested;
-        const int direction = requested > current ? 1 : -1;
-        int best = current, nearest = 101;
-        for (int i = current + direction; i >= 0 && i <= 100; i += direction) {
-            if (!supports(i))
-                continue;
-            const int distance = i > requested ? i - requested : requested - i;
-            if (distance <= nearest) {
-                best = i;
-                nearest = distance;
-            }
-        }
-        return best;
-    }
-};
-PanelLevels panelLevels;
-HANDLE openLcd() {
-    return CreateFileW(L"\\\\.\\LCD", 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0,
-                       nullptr);
-}
-// The UI owns a single shared-access, zero-rights LCD handle.
-// Invalidate it on a topology or power change, and retry failed queries once.
-// Never replay a write whose outcome is unknown.
-HANDLE lcdCache;
-void releaseLcd() {
-    if (lcdCache)
-        CloseHandle(lcdCache);
-    lcdCache = nullptr;
-}
-int panel(int target = -1) {
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        if (!lcdCache) {
-            auto handle = openLcd();
-            if (handle == INVALID_HANDLE_VALUE)
-                return -1;
-            lcdCache = handle;
-        }
-        const auto f = lcdCache;
-        DISPLAY_BRIGHTNESS d = {};
-        DWORD n = 0;
-        int b = -1;
-        if (DeviceIoControl(f, IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS, nullptr, 0, &d, sizeof d, &n,
-                            nullptr) &&
-            n >= sizeof d) {
-            bool ac = d.ucDisplayPolicy == DISPLAYPOLICY_AC;
-            if (d.ucDisplayPolicy != DISPLAYPOLICY_DC && !ac) {
-                SYSTEM_POWER_STATUS s = {};
-                ac = GetSystemPowerStatus(&s) && s.ACLineStatus == 1;
-            }
-            b = ac ? d.ucACBrightness : d.ucDCBrightness;
-            if (target >= 0 && target <= 100 && b <= 100) {
-                panelLevels.query(f);
-                target = panelLevels.target(b, target);
-                d.ucDisplayPolicy = ac ? DISPLAYPOLICY_AC : DISPLAYPOLICY_DC;
-                if (ac)
-                    d.ucACBrightness = target;
-                else
-                    d.ucDCBrightness = target;
-                b = DeviceIoControl(f, IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS, &d, sizeof d, nullptr, 0, &n,
-                                    nullptr)
-                        ? target
-                        : -1;
-            }
-            if (b < 0 || b > 100) {
-                releaseLcd();
-                panelLevels = {};
-                return -1;
-            }
-            return b;
-        }
-        releaseLcd();
-        panelLevels = {};
-    }
-    return -1;
-}
+#include "panel.h"
 
 struct MonitorApi {
     HMODULE module;
@@ -131,6 +27,16 @@ struct DisplayList {
     MonitorApi api;
     ExternalDisplay* entries;
     size_t count, capacity;
+    DisplayList() = default;
+    DisplayList(const DisplayList&) = delete;
+    DisplayList& operator=(const DisplayList&) = delete;
+
+    void swapWith(DisplayList& other) {
+        std::swap(api, other.api);
+        std::swap(entries, other.entries);
+        std::swap(count, other.count);
+        std::swap(capacity, other.capacity);
+    }
     bool grow() {
         if (count < capacity)
             return true;
@@ -169,7 +75,9 @@ struct DisplayList {
             HeapFree(GetProcessHeap(), 0, entries);
         if (api.module)
             FreeLibrary(api.module);
-        *this = {};
+        api = {};
+        entries = nullptr;
+        count = capacity = 0;
     }
 };
 
@@ -253,16 +161,14 @@ BOOL CALLBACK collectDisplays(HMONITOR monitor, HDC, LPRECT, LPARAM) {
             entry.label[used++] = description[j];
         }
         Text(entry.label + used, _countof(entry.label) - used)
-            .append(L" (")
-            .number(scanning.count)
-            .character(L')');
+            .write(L" (", scanning.count, L")");
         DISPLAY_DEVICEW device = {};
         device.cb = sizeof(device);
         EnumDisplayDevicesW(info.szDevice, i, &device, EDD_GET_DEVICE_INTERFACE_NAME);
         if (device.DeviceID[0])
             lstrcpynW(entry.key, device.DeviceID, _countof(entry.key));
         else
-            Text(entry.key).append(info.szDevice).character(L'/').number(i);
+            Text(entry.key).write(info.szDevice, L"/", i);
     }
     return TRUE;
 }
@@ -307,9 +213,22 @@ void cancelPowerCheck() {
 // The monitor may have changed independently since the previous hover.
 // Preserve relative input until the fresh read returns, including steps
 // that would hit a limit if computed from the stale percentage.
+// At 100%, +5 then -5 must finish at 95%. A net offset alone would give 100%.
 struct PendingSteps {
-    int percent = 0;
+    static constexpr UINT lifetimeMs = 1500;
     ULONGLONG last = 0;
+    int offset = 0, floor = 0, headroom = 0;
+    bool lastStepDown = false;
+
+    void add(int change) {
+        // Apply the same step to both endpoints. Any fresh reading between
+        // them follows the net offset until it meets one of these limits.
+        offset = clamp(offset + change, -100, 100);
+        floor = clamp(floor + change, 0, 100);
+        headroom = clamp(headroom - change, 0, 100);
+        lastStepDown = change < 0;
+    }
+    int apply(int actual) const { return clamp(actual + offset, floor, 100 - headroom); }
 };
 PendingSteps pendingSteps;
 void cancelDisplaySteps() {
@@ -317,15 +236,15 @@ void cancelDisplaySteps() {
 }
 void deferDisplayStep(int change, ULONGLONG now) {
     auto& pending = pendingSteps;
-    if (now - pending.last > 1500)
+    if (now - pending.last > PendingSteps::lifetimeMs)
         pending = {};
     pending.last = now;
-    pending.percent = clamp(pending.percent + change, -100, 100);
+    pending.add(change);
     update(clamp(level + change, 0, 100));
 }
 void clearRecovery() {
     if (retryScheduled) {
-        KillTimer(owner, 9);
+        KillTimer(owner, displayRetryTimer);
         retryScheduled = false;
     }
     retries = 0;
@@ -341,13 +260,12 @@ void selectDisplay(int index) {
 }
 void requestRecovery() {
     if (!testing && !retryScheduled && !discoveryPending && retries < 5) {
-        retryScheduled = SetTimer(owner, 9, 500u << retries, nullptr) != 0;
+        retryScheduled = SetTimer(owner, displayRetryTimer, 500u << retries, nullptr) != 0;
         ++retries;
     }
 }
 void acceptScan() {
-    currentDisplays = scanning;
-    scanning = {};
+    currentDisplays.swapWith(scanning);
     discoveryPending = false;
     displaysKnown = true;
     for (size_t i = 0; i < externalCount; i++) {
@@ -366,7 +284,7 @@ void discoverDisplays(bool synchronous = false) {
         return;
     }
     if (retryScheduled) {
-        KillTimer(owner, 9);
+        KillTimer(owner, displayRetryTimer);
         retryScheduled = false;
     }
     internalAvailable = panel() >= 0;
@@ -375,8 +293,7 @@ void discoverDisplays(bool synchronous = false) {
     monitorWorker.cancel();
     displayWritePending = displayReadPending = checkingPower = false;
     cancelDisplaySteps();
-    scanning = currentDisplays;
-    currentDisplays = {};
+    scanning.swapWith(currentDisplays);
     selectedExternal = -1;
     discoveryPending = true;
     if (synchronous || testing) {
@@ -391,13 +308,12 @@ void discoverDisplays(bool synchronous = false) {
 void retryDisplays() {
     if (!retryScheduled)
         return;
-    KillTimer(owner, 9);
+    KillTimer(owner, displayRetryTimer);
     retryScheduled = false;
     discoverDisplays();
 }
 void topologyChanged() {
     releaseLcd();
-    panelLevels = {};
     retries = 0;
     if (!discoveryPending && !previousKey[0] && !externalCount && panel() >= 0) {
         internalAvailable = true;
@@ -504,7 +420,8 @@ void finishDisplayWrite() {
     if (selectedExternal < 0)
         return;
     bool verify = checkingPower && result.task == MonitorWorker::Read;
-    int adjustment = GetTickCount64() - pendingSteps.last <= 1500 ? pendingSteps.percent : 0;
+    const bool expired = GetTickCount64() - pendingSteps.last > PendingSteps::lifetimeMs;
+    const PendingSteps steps = expired ? PendingSteps{} : pendingSteps;
     cancelDisplaySteps();
     displayWritePending = displayReadPending = checkingPower = false;
     if (!result.valid) {
@@ -518,8 +435,8 @@ void finishDisplayWrite() {
     d.maximum = result.maximum;
     d.lastValue = result.value;
     int actual = cachedLevel();
-    int target = clamp(actual + adjustment, 0, 100);
-    if (target != actual || (adjustment < 0 && !actual && needsLastStep())) {
+    int target = steps.apply(actual);
+    if (target != actual || (steps.lastStepDown && target == 0 && needsLastStep())) {
         update(writePanelValue(target));
         return;
     }

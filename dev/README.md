@@ -2,7 +2,17 @@
 
 [App and downloads](../README.md) · [C++ source](BrightWheel.cpp) · [Memory design and measurements](MEMORY.md) · [Contributing](CONTRIBUTING.md)
 
-[Rust learning mirror](rust-mirror/) — follow the same tray gesture, brightness change and Flux schedule in Rust.
+## Follow one scroll
+
+The installer ships C++. The [Rust mirror](rust-mirror/) implements the same gesture with different Windows plumbing. Start with a panel at 50% and a 5% step.
+
+| What happens | C++ | Rust |
+| --- | --- | --- |
+| Four +30 touchpad deltas make one +120 notch. | [`Scroll::ticks` and `scrollBrightness`](BrightWheel.cpp) | [`Scroll::ticks` and `wheel`](rust-mirror/src/main.rs) |
+| The panel receives a request for 55%. A panel with coarse steps may choose a different supported level. | [`PanelLevels::target`](panel.h) | [`nearest_level`](rust-mirror/src/display.rs) |
+| The label shows the applied level. The sun stays in the same tier at 55%. | [`update` and `redrawLabel`](BrightWheel.cpp) | [`update`](rust-mirror/src/tray.rs) |
+
+**Try a boundary case.** An external monitor is at 100%. Scroll up one step, then down one while a read is pending. The result should be 95%. Adding the steps first would give 100%. Compare `PendingSteps` in [C++](displays.h) and [Rust](rust-mirror/src/display.rs) with the [C++ replay test](tests/monitor-worker.cpp) and Rust’s `deferred_steps_match_replaying_each_step`. Both tests work without an external monitor.
 
 ## Build and test
 
@@ -44,12 +54,12 @@ Run `.\package.ps1` with NSIS 3.13 on PATH, or pass `-MakeNSIS 'C:\path\to\maken
 
 ## Implementation notes
 
-The read-only `--displays` option reports the laptop brightness interface and physical monitors exposing DDC/CI brightness. BrightWheel checks hardware after a display change or resume. Display choices apply to the current session.
+The read-only [`--displays` option](diagnostics.h) reports the laptop brightness interface and physical monitors exposing DDC/CI brightness. BrightWheel checks hardware after a display change or resume. Display choices apply to the current session.
 
-- **Brightness.** The first write checks which levels the built-in panel accepts. If a hardware key changes brightness during a scroll, BrightWheel checks the panel again before the next step or after 500 ms. Simple labels use glyph indices from the selected font. Other text uses normal Windows shaping. Leaving the icon hides the readout. The fallback pointer check slows from 360 ms to 1.2 seconds during a stationary hover.
-- **Menus.** The popup and native fallback share [the same commands](choices.h). At zero, scroll down for 250 ms and 90 wheel units with a touchpad or fractional wheel, or 500 ms and 180 units with a conventional wheel. Downward scrolling keeps Sleep open. Scroll up to dismiss it or right-click to close it. Settings closes on scroll. All menus wait five seconds after the pointer leaves the menu and icon. Returning resets the timer.
+- **Brightness.** The first write checks which levels the built-in panel accepts. A new gesture reads the panel first. Within a gesture, BrightWheel keeps the last applied level because the driver can briefly report the previous one. Simple labels use glyph indices from the selected font. Other text uses normal Windows shaping. Leaving the icon hides the readout. The fallback pointer check slows from 360 ms to 1.2 seconds during a stationary hover.
+- **Menus.** The [custom popup](lite-window.h) and [native fallback](menus.h) share [the same commands](choices.h). At zero, scroll down for 250 ms and 90 wheel units with a touchpad or fractional wheel, or 500 ms and 180 units with a conventional wheel. Scroll in either direction, pinch or right-click to close Settings, Sleep or More. At zero, pause before scrolling down to open Sleep again. All menus wait five seconds after the pointer leaves the menu and icon. Returning resets the timer.
 - **Flux.** A desktop color matrix follows the [local schedule](../README.md#flux-mode). If another program owns the tint, BrightWheel leaves it alone and checks again once a minute. It reuses the session because restarting it increased resident RAM and repeatedly unloading the DLL raised peak commit. Returning to neutral or turning off Flux releases the session after a successful restore, except for the one-minute neutral transition at 06:30.
-- **Memory.** BrightWheel imports Kernel32, User32 and Gdi32 directly. It uses the classic heap, compiled tray icons and fixed storage for menu rows and small monitor lists. The idle timer requests a smaller working set after 1.5 seconds at startup and 4.5 seconds after activity. The built-in panel is checked every three seconds and at gesture boundaries. Working-set limits affect resident pages and cannot cap private commit.
+- **Memory.** BrightWheel imports Kernel32, User32 and Gdi32 directly. It uses the classic heap, compiled tray icons and fixed storage for menu rows and small monitor lists. The idle timer requests a smaller working set after 1.5 seconds at startup and 4.5 seconds after activity. Hover and each new gesture read the built-in panel immediately. When the label is hidden, the icon checks for hardware key changes every three seconds. Working-set limits affect resident pages and cannot cap private commit.
 - **Settings.** The app stores step size and Flux under `HKCU\Software\BrightWheel`. The startup check compares the current executable with the Run entry. Installation migrates an existing BrightWheel startup entry to the installed path.
 
 ## Asynchronous external monitor controls

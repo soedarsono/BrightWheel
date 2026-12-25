@@ -6,28 +6,38 @@ struct Choice {
     const wchar_t* label;
     UINT id, state;
 };
-constexpr UINT openList = 26;
+// A page selects the rows to draw. A command identifies the row that was chosen.
+enum class MenuPage { Settings, Sleep, More };
+namespace MenuId {
+enum : int {
+    startup = 20, displaySettings, exit, flux, builtIn, rescan, displayPicker,
+    sleep = 50, more, restart, shutDown
+};
+}
 constexpr int rowCount = 12;
 Arena<Choice, rowCount> rowArena;
-bool prepareChoices(int page = 0) {
+bool prepareChoices(MenuPage page = MenuPage::Settings) {
     rowArena.reset();
-    auto add = [](const wchar_t* label, UINT id, UINT state = 0) {
+    bool complete = true;
+    auto add = [&](const wchar_t* label, UINT id, UINT state = 0) {
         if (auto slot = rowArena.take())
             *slot = {label, id, state};
+        else
+            complete = false;
     };
-    if (page) {
-        if (page == 1)
-            add(L"More\x2026", 51);
+    if (page != MenuPage::Settings) {
+        if (page == MenuPage::Sleep)
+            add(L"More\x2026", MenuId::more);
         else {
-            add(L"Restart\x2026", 52);
-            add(L"Shut down\x2026", 53);
+            add(L"Restart\x2026", MenuId::restart);
+            add(L"Shut down\x2026", MenuId::shutDown);
         }
-        add(L"Sleep", 50);
-        return rowArena.used == (page == 1 ? 2u : 3u);
+        add(L"Sleep", MenuId::sleep);
+        return complete;
     }
-    add(L"Turn OFF BrightWheel", 22);
-    add(L"Display settings", 21);
-    add(L"Brightness display", openList);
+    add(L"Turn OFF BrightWheel", MenuId::exit);
+    add(L"Display settings", MenuId::displaySettings);
+    add(L"Brightness display", MenuId::displayPicker);
     add(nullptr, 0, MF_SEPARATOR);
     add(L"Screen brightness", 0, MF_GRAYED);
     // Store the labels inline. A table of pointers needs another relocation page.
@@ -40,15 +50,18 @@ bool prepareChoices(int page = 0) {
     for (const auto& item : steps)
         add(item.label, item.id, step == item.id ? MF_CHECKED : 0);
     add(nullptr, 0, MF_SEPARATOR);
-    add(L"Start with Windows", 20, starts() ? MF_CHECKED : 0);
+    add(L"Start with Windows", MenuId::startup, starts() ? MF_CHECKED : 0);
     int k = strength(minuteNow());
     add(!flux    ? L"Flux mode"
         : paused ? L"Flux mode (paused)"
         : k > 0  ? L"Flux mode (warm)"
         : k < 0  ? L"Flux mode (cool)"
                  : L"Flux mode (daylight)",
-        23, flux ? MF_CHECKED : 0);
-    return rowArena.used == rowCount;
+        MenuId::flux, flux ? MF_CHECKED : 0);
+    return complete;
+}
+int displayChoiceCount() {
+    return 2 + int(internalAvailable) + int(externalCount); // Back, screens, rescan.
 }
 Choice displayChoice(int row) {
     if (row == 0)
@@ -56,7 +69,7 @@ Choice displayChoice(int row) {
     --row;
     if (internalAvailable) {
         if (!row)
-            return {L"Built-in screen", 24, usingInternalPanel() ? UINT(MF_CHECKED) : 0u};
+            return {L"Built-in screen", MenuId::builtIn, usingInternalPanel() ? UINT(MF_CHECKED) : 0u};
         --row;
     }
     if (unsigned(row) < externalCount)
@@ -64,5 +77,5 @@ Choice displayChoice(int row) {
                 row == selectedExternal ? UINT(MF_CHECKED) : 0u};
     if (discoveryPending)
         return {L"Detecting displays\x2026", 0, MF_GRAYED};
-    return {L"Detect displays again", 25, 0};
+    return {L"Detect displays again", MenuId::rescan, 0};
 }

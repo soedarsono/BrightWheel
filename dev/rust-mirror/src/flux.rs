@@ -67,13 +67,7 @@ struct Filter<S: Session> {
 
 impl<S: Session> Filter<S> {
     const fn new(backend: Backend) -> Self {
-        Self {
-            session: None,
-            backend,
-            close_pending: false,
-            confirmed: 0,
-            pending: 0,
-        }
+        Self { session: None, backend, close_pending: false, confirmed: 0, pending: 0 }
     }
 
     fn release(&mut self) -> bool {
@@ -90,11 +84,7 @@ impl<S: Session> Filter<S> {
     // Accept an unconfirmed write only if the next read sees exactly that tint.
     // Another program may have changed the desktop during the handoff.
     fn reconcile(&mut self) -> Result<(), Failure> {
-        let current = self
-            .session
-            .as_ref()
-            .and_then(S::read)
-            .ok_or(Failure::Unverified)?;
+        let current = self.session.as_ref().and_then(S::read).ok_or(Failure::Unverified)?;
         let pending = std::mem::take(&mut self.pending);
         if current == tint(0) {
             self.confirmed = 0;
@@ -182,11 +172,11 @@ pub fn time() -> (i32, u32) {
 
 pub unsafe fn schedule() {
     let u = ui();
-    KillTimer(u.owner, 5);
+    KillTimer(u.owner, timer::FLUX);
     if !u.flux {
         edit(|u| u.paused = false);
         if !apply(0) {
-            SetTimer(u.owner, 5, 60000, None);
+            SetTimer(u.owner, timer::FLUX, 60000, None);
         }
         return;
     }
@@ -195,17 +185,11 @@ pub unsafe fn schedule() {
     // Keep an existing session through the single neutral minute at 06:30.
     let paused = !FILTER.with_borrow_mut(|f| f.apply(k, m == 390));
     edit(|u| u.paused = paused);
-    let delay = (1..30)
-        .find(|n| strength((m + n) % 1440) != k)
-        .unwrap_or(30);
+    let delay = (1..30).find(|n| strength((m + n) % 1440) != k).unwrap_or(30);
     SetTimer(
         u.owner,
-        5,
-        if paused {
-            60000
-        } else {
-            delay as u32 * 60000 - elapsed_ms
-        },
+        timer::FLUX,
+        if paused { 60000 } else { delay as u32 * 60000 - elapsed_ms },
         None,
     );
 }

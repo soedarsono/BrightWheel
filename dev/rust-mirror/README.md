@@ -4,6 +4,8 @@ A source-only companion to the [C++ release](../BrightWheel.cpp) for Windows 11 
 
 ## Follow one scroll
 
+[Compare the same gesture in C++ and Rust](../README.md#follow-one-scroll). C++ checks for hardware key changes on a timer and groups rapid label redraws. Rust listens for Windows power notifications and lets Windows combine paint requests.
+
 Start at `hover` in [tray.rs](src/tray.rs). It places a transparent input window over the sun. When Windows sends that window a wheel event, `wheel` in [main.rs](src/main.rs) accumulates small touchpad deltas into brightness steps. `Displays::write` in [display.rs](src/display.rs) applies the new level. Back in `tray::update`, the percentage label and icon reflect the result.
 
 | File | What to look for |
@@ -11,7 +13,7 @@ Start at `hover` in [tray.rs](src/tray.rs). It places a transparent input window
 | [src/main.rs](src/main.rs) | Startup, the Windows message loop and the hold-at-zero power gesture. The heap cleanup runs before window creation. |
 | [src/registry.rs](src/registry.rs) | Saved preferences and startup path checks using the Windows registry API set. |
 | [src/tray.rs](src/tray.rs) | Icon tiers, hover label, menu order and the display picker. |
-| [src/display.rs](src/display.rs) | Laptop panel requests and external monitor controls. A `Drop` implementation releases each physical monitor handle. |
+| [src/display.rs](src/display.rs) | An `OwnedHandle` keeps the LCD open between reads and writes. Power and display changes, failed requests and shutdown release it. External monitors have separate handles. |
 | [src/display_worker.rs](src/display_worker.rs) | One on-demand thread discovers and reads external monitors, then coalesces brightness writes during scrolling. |
 | [src/flux.rs](src/flux.rs) | Local schedule and tint ownership. [Tests](src/flux/tests.rs) simulate failed writes and competing filters. |
 | [src/flux/desktop_color.rs](src/flux/desktop_color.rs) | Adaptive Flux tries the undocumented User32 API only on x64 version 10.0.26100.10248. Other versions and failed checks use Windows Magnification. |
@@ -27,9 +29,11 @@ For the built-in panel, the tray calls the LCD interface directly. The first wri
 
 **One pending request.** The worker takes the next request under a mutex and unlocks it before entering the driver. New scroll events replace a pending write with the latest target. At the end of a burst the worker posts `DISPLAY_DONE`. Only the tray draws the label or opens menus. [Worker source](src/display_worker.rs)
 
-**Reconciliation.** A hover shows the cached brightness immediately. If the user scrolls during the read, the tray previews the steps and applies their combined adjustment to the fresh hardware level. Leaving the icon cancels that adjustment. After a failed write the worker reads the actual level before reporting its result. Each wheel event checks for a finished request before calculating its next target, even if the completion message is still in the queue. [Message dispatch](src/main.rs)
+**Reconciliation.** A hover shows the cached brightness immediately. If the user scrolls during the read, the tray previews each step. Once the read returns, `PendingSteps` applies the gesture to the fresh level, preserving direction changes at 0% and 100%. Leaving the icon cancels that adjustment. After a failed write the worker reads the actual level before reporting its result. Each wheel event checks for a finished request before calculating its next target, even if the completion message is still in the queue. [Message dispatch](src/main.rs)
 
 **Disconnects.** A failed read schedules up to five discovery retries with increasing delays. The selected device's identity survives a disconnect, so a scroll cannot silently switch to the laptop panel. Changing the selection cancels queued work while an in-flight driver call retains its own handles. At exit, the tray shuts down before waiting for that call to return.
+
+To check this without a monitor, run `cargo +stable-x86_64-pc-windows-gnu test --locked deferred_steps`. The test compares the compact calculation with applying two steps in order at all 101 starting levels.
 
 The simulated display test covers delayed reads and writes, a failed write followed immediately by another step, coarse hardware levels and selection changes.
 
