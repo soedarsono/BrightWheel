@@ -60,7 +60,13 @@ static BOOL WINAPI fakeLcd(HANDLE, DWORD request, LPVOID input, DWORD, LPVOID ou
 #define GetProcAddress fakeProc
 #define DeviceIoControl fakeLcd
 #define CreateFileW(...) (++opens, CreateEventW(nullptr, TRUE, FALSE, nullptr))
+static BOOL WINAPI testCursor(POINT* p) {
+    *p = {20, 20};
+    return TRUE;
+}
+#define GetCursorPos testCursor
 #include "../BrightWheel.cpp"
+#undef GetCursorPos
 #undef CreateFileW
 #undef DeviceIoControl
 #undef GetProcAddress
@@ -170,6 +176,13 @@ int main() {
     if (reads != 1 || level != 50)
         return 4;
     menuUp = false;
+    // A menu may have opened at zero before a hardware key changed the
+    // panel. Check that the menu handoff samples it before suppressing a swipe.
+    RECT areaAtCursor = {10, 10, 30, 30};
+    update(0);
+    hover(&areaAtCursor);
+    if (!active || level != 60) return 64;
+    leave();
     active = true;
     // A new wheel burst should read the real level when an unannounced
     // hardware change happened during the previous hover.

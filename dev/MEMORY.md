@@ -1,6 +1,6 @@
 # How BrightWheel keeps memory low
 
-[Build instructions](README.md#build-and-test) · [Tray and input](BrightWheel.cpp) · [Regression tests](tests/)
+[Build instructions](README.md#build-and-test) · [Tray and input](BrightWheel.cpp) · [Regression tests](tests/) · [Engineering notes and experiments](ENGINEERING.md)
 
 A useful measurement starts with a fresh launch. Hover, scroll, open both menus and leave the app alone. Three different costs show up along that path.
 
@@ -24,15 +24,15 @@ The packaged app uses the classic heap. It asks Windows to reclaim unused heap r
 
 ### Make each scroll cheap
 
-The UI thread keeps one shared-access LCD handle. The first write queries supported percentages and records all 101 possibilities in four 32-bit words. [PanelLevels](panel.h) chooses a supported step in the requested direction, including on panels with gaps between levels. A failed level read invalidates the handle. If a capability query fails, the next write retries it once. A failed write may already have reached the panel, so the code avoids blindly repeating it.
+The UI thread keeps one shared-access LCD handle. On a new gesture, [PanelReading](panel.h) queries capabilities if needed and records the 101 possible percentages in four 32-bit words. A failed query gets one later attempt. The timing decision and the write share that probe. A failed level read invalidates the handle. A failed write may already have reached the panel, so the app never replays it automatically.
 
 The app reads the panel on hover and again at the start of a gesture. That first step uses the same reading to select the AC or battery setting. Inside a burst it keeps the in-flight level because a driver can briefly return the previous value. While the label is hidden, the tray checks the LCD every three seconds. Hardware keys may take that long to update the icon. Hover uses its own faster timer. Menus and external displays skip the LCD check. When the icon changes tier, the label paints before BrightWheel calls Explorer.
 
-The built-in panel receives every brightness step. During a rapid burst, changes within 12 ms of the last label refresh share one pending redraw. Further input never postpones that timer. A tier change, either endpoint or a failed timer request triggers immediate invalidation. Leaving the icon cancels pending work. Explorer receives an icon update only on a transition between 0, 1–33, 34–66 and 67–100%. The four icons are compiled resources. [Fonts](fonts.h) caches the two font handles and line metrics by DPI. Simple labels can use glyph indices directly, while names that need shaping or fallback use Windows text rendering. Rounded window regions are replaced only when the geometry changes.
+[PanelBatch](panel-batch.h) combines pending steps on a continuous LCD and commits the latest goal after 25 ms of quiet or at a scheduled limit of 48 ms from the first input. Reversal can eliminate a write entirely. After a fresh read, a changed hardware value takes priority. Departure normally flushes pending work. Suspend and topology changes discard it. Sparse panels and endpoints use the direct path. A separate 12 ms timer groups rapid label repaints. The icon changes at boundaries between 0, 1–33, 34–66 and 67–100%. [Fonts](fonts.h) caches font handles and line metrics by DPI.
 
-### Reuse one popup and bound temporary storage
+### Reuse popup windows and bound temporary storage
 
-[LitePopup](lite-window.h) reuses one window for settings, the display picker, Sleep and More. Hovering usually invalidates just the old and new rows. The normal path needs no mouse hook. If the window cannot be created, the native menu uses the same [command definitions](choices.h). Windows draws the fallback rows.
+[LitePopup](lite-window.h) normally reuses separate windows for the larger Settings and smaller power menus. Compatible geometry permits reuse of a rounded region. If only one window is available, both layouts can share it. The [native fallback](menus.h) draws the same [commands](choices.h) if the custom path is unavailable. The normal path needs no global mouse hook.
 
 The 12 settings rows share a fixed [arena](arena.h). Each row holds a command, flags and a borrowed label. Resetting the arena rewinds one index. Only trivially copyable records belong here. Handles and other resources still need explicit cleanup. A separate [scan arena](scan-space.h) lets the monitor worker enumerate devices while the UI owns its rows.
 
@@ -52,13 +52,13 @@ A [short-lived worker](monitor-worker.h) serializes slow DDC/CI calls. A single 
 
 [Adaptive Flux](README.md#adaptive-flux) stores the last confirmed tint and the pending request as two integer strengths. After a failed readback, the fallback reconstructs both matrices and checks the current desktop before writing. This avoids repeating a successful write or replacing an unrelated filter. A Windows update can change which API runs.
 
-After initialization BrightWheel requests a total working-set maximum of 876 KiB. It requests 320 KiB after 1.5 seconds of startup inactivity or 4.5 seconds after interaction. The timer defers trimming until the handler unwinds and the worker is quiet. New activity restores the active budget. Windows can reject these requests. Launch can exceed both figures, and reusing evicted pages can cause page faults. A soft fault can be satisfied from memory. [Working-set limits](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-setprocessworkingsetsizeex)
+At the executable entry point BrightWheel requests a 2,600 KiB maximum total working set. After initialization it asks for 1,000 KiB and leaves that limit in place across gestures. A quiet startup requests a trim after 1.5 seconds. After interaction the delay is 4.5 seconds. The message loop waits until the handler returns and the monitor worker is quiet. Windows can reject a limit. Earlier initialization can also exceed it. A trim can add page faults on reuse. [Working-set limits](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-setprocessworkingsetsizeex)
 
 Two Windows threads exited around 30 seconds into our startup traces. Heap pages became resident again even as private commit fell. A tighter working-set limit caused extra page faults. The main loop now handles the owner's periodic LCD check directly when the timer has no callback. It leaves other messages and nested menu loops on their usual paths.
 
-On the eleventh LCD check (roughly 33 seconds), the app makes one additional trim request if the idle budget is active and the UI and worker are quiet. It skips that opportunity when busy. No new timer or thread is needed. The interval is empirical. The two idle-only trials briefly reached 108–116 KiB of private RAM around thread exit.
+[StartupCleanup](BrightWheel.cpp) uses the existing three-second LCD cadence. From 27 seconds until 60 seconds, it checks a quiet process for a drop of at least 16 KiB below initial private commit. The first qualifying drop ends observation. A working set above 160 KiB then triggers a single additional trim. A failed sample or expiry also ends observation. [Startup tests](tests/startup-cleanup.cpp) exercise these boundaries.
 
-With warm Flux on, three launches on one Windows 11 laptop each settled at 40 KiB before use and 64 KiB about seven seconds after four rounds of hover, full and fractional scrolling, Settings and Sleep. Peak private commit ranged from 1,408 to 1,420 KiB. The previous build also settled at 64 KiB after use. Active page faults averaged 1.5% higher, with overlapping run ranges. Retest both cold and repeated interactions before adjusting the budget.
+In an earlier fixed-delay build with warm Flux on, three launches on one Windows 11 laptop each settled at 40 KiB before use and 64 KiB about seven seconds after four rounds of hover, full and fractional scrolling, Settings and Sleep. Peak private commit ranged from 1,408 to 1,420 KiB. The previous build also settled at 64 KiB after use. Active page faults averaged 1.5% higher, with overlapping run ranges. Retest both cold and repeated interactions before adjusting the budget.
 
 The package sets the single-processor image flag. Windows chooses the logical processor. The monitor worker can still run while the UI waits for messages. Omit `-SingleCore` to compare unrestricted scheduling on another PC. Use `-SegmentHeap` to isolate the allocator change.
 

@@ -7,6 +7,13 @@
 
 constexpr UINT displayRetryTimer = 9;
 
+// Keep the recurring LCD tick, message pump and their small helpers adjacent.
+// MinGW places these functions together in the executable code section.
+#if defined(__GNUC__) && __GNUC__ >= 9 && defined(_WIN32)
+#define BW_IDLE __attribute__((noipa, section(".text$bw_idle")))
+#else
+#define BW_IDLE
+#endif
 #include "panel.h"
 
 struct MonitorApi {
@@ -197,7 +204,7 @@ void releaseDisplays() {
 // A disconnected selected external display must never redirect a wheel
 // gesture to the laptop or a different screen. Preserve its key until the
 // display returns or the user explicitly selects another target.
-bool usingInternalPanel() { return selectedExternal < 0 && internalAvailable && !previousKey[0]; }
+BW_IDLE bool usingInternalPanel() { return selectedExternal < 0 && internalAvailable && !previousKey[0]; }
 void cancelPowerCheck() {
     checkingPower = false;
 }

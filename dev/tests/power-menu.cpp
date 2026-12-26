@@ -186,6 +186,7 @@ int main() {
     }
     if (liteWindow)
         DestroyWindow(liteWindow);
+    if (powerWindow) DestroyWindow(powerWindow);
     DestroyWindow(owner);
     puts("PASS: shared scroll dismissal, timeout and More");
 }

@@ -15,8 +15,7 @@ void drawMenu(HDC dc, RECT r, int dpi, Choice choice, bool focus, bool back) {
             ++i;
         text[len++] = source[i];
     }
-    auto font = menuFont.forDpi(13, dpi);
-    auto old = SelectObject(dc, font);
+
     SetTextColor(dc, fore);
     SetBkColor(dc, bg);
     int cy = (r.top + r.bottom) / 2;
@@ -32,5 +31,5 @@ void drawMenu(HDC dc, RECT r, int dpi, Choice choice, bool focus, bool back) {
         SelectObject(dc, prev);
         DeleteObject(pen);
     }
-    SelectObject(dc, old);
+
 }

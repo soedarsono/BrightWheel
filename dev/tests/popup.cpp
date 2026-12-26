@@ -187,7 +187,8 @@ int main() {
         int result = liteTrack({485, 550, 515, 590});
         KillTimer(owner, 79);
         if (liteActive || rowArena.used || IsWindowVisible(liteWindow) || IsWindowVisible(pad) ||
-            GetCapture() == liteWindow)
+            GetCapture() == liteWindow || GetFocus() == liteWindow || GetForegroundWindow() == liteWindow ||
+            (powerWindow && (GetFocus() == powerWindow || GetForegroundWindow() == powerWindow)))
             return 7;
         auto duration = GetTickCount64() - start;
         printf("%d -> %d (%llu ms)\n", trial, result, duration);
@@ -222,6 +223,7 @@ int main() {
     puts("PASS: double-click opens Sleep and More at 68% from both input paths");
     DestroyWindow(pad);
     DestroyWindow(liteWindow);
+    if (powerWindow) DestroyWindow(powerWindow);
     DestroyWindow(owner);
     puts("PASS: display picker, selection, Escape, wheel, right-click, icon re-entry, timeout, keyboard, "
          "pointer and back");

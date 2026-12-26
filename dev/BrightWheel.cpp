@@ -48,7 +48,7 @@ void initializeDefaults() {
 }
 #include "flux.h"
 
-int tier(int b) { return b <= 0 ? 0 : b <= 33 ? 1 : b <= 66 ? 2 : 3; }
+BW_IDLE int tier(int b) { return b <= 0 ? 0 : b <= 33 ? 1 : b <= 66 ? 2 : 3; }
 // Four precompiled icons, starting with a crescent at zero.
 HICON sun(int t) {
     return (HICON)LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(100 + t), IMAGE_ICON, 32, 32, 0);
@@ -57,8 +57,7 @@ bool area(RECT& r) {
     NOTIFYICONIDENTIFIER id = {sizeof(id)};
     id.hWnd = owner;
     id.uID = 1;
-    auto rect = shell.get<decltype(&Shell_NotifyIconGetRect)>("Shell_NotifyIconGetRect");
-    return rect && SUCCEEDED(rect(&id, &r)) && !IsRectEmpty(&r);
+    return shell.area(id, r);
 }
 // Construct the Explorer message only during an actual change. The tray
 // identity lives in the owner HWND and icon ID. Only ADD sets the callback.
@@ -78,8 +77,8 @@ bool notifyTray(DWORD command) {
         ni.uVersion = NOTIFYICON_VERSION_4;
     return sendTray(command, ni);
 }
-// Only merge label paints during a rapid burst. The LCD, tray tier and
-// first step respond immediately. Later input never moves the deadline.
+// The label timer merges immediate updates from unbatched displays.
+// The built-in panel has its own deadline in panel-batch.h.
 constexpr UINT meterTimer = 8;
 constexpr UINT labelIntervalMs = 12;
 bool meterPending;
@@ -169,11 +168,12 @@ struct Scroll {
     }
 } scroll;
 
-// Budget transitions happen at launch, first interaction and idle.
-constexpr SIZE_T activeKiB = 876, idleKiB = 320;
+// Apply the post-startup limit once. Idle still releases pages after 4.5 s
+// of quiet. The next hover does not need to renegotiate the working set.
+constexpr SIZE_T activeKiB = 1000;
 constexpr UINT idleTimer = 6;
 constexpr UINT quietMs = 4500;
-bool idleBudget, trimRequested;
+bool settled, trimRequested;
 void idleLater() {
     if (!testing)
         SetTimer(owner, idleTimer, quietMs, nullptr);
@@ -184,15 +184,53 @@ bool residentBudget(SIZE_T kib) {
 }
 void resumeWork() {
     trimRequested = false;
-    if (!idleBudget) return;
-    idleBudget = false;
-    if (!residentBudget(activeKiB)) {
-        // If the active budget was rejected, drop enforcement for this process.
-        SetProcessWorkingSetSizeEx(GetCurrentProcess(), 80u * 1024, idleKiB * 1024,
-                                   QUOTA_LIMITS_HARDWS_MAX_DISABLE);
-    }
+    if (!settled) return;
+    settled = false;
     idleLater();
 }
+// Startup workers can retire at different times. Look for a drop in commit
+// while their cleanup pages are still resident. Use the existing LCD cadence.
+struct StartupCleanup {
+    static constexpr SIZE_T releaseBytes = 16 * 1024;
+    static constexpr SIZE_T residentThreshold = 160 * 1024;
+    static constexpr ULONGLONG lifetimeMs = 60000, firstCheckMs = 27000;
+    SIZE_T initialCommit = 0;
+    ULONGLONG deadline = 0;
+
+    static bool sample(PROCESS_MEMORY_COUNTERS_EX& m) {
+        return K32GetProcessMemoryInfo(GetCurrentProcess(),
+            reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&m), sizeof(m)) != FALSE;
+    }
+    void begin() {
+        PROCESS_MEMORY_COUNTERS_EX m = {};
+        if (sample(m) && m.PrivateUsage >= releaseBytes) {
+            initialCommit = m.PrivateUsage;
+            deadline = GetTickCount64() + lifetimeMs;
+        }
+    }
+    bool due(SIZE_T commit, SIZE_T resident) {
+        if (!deadline || commit > initialCommit - releaseBytes) return false;
+        deadline = 0; // Never repeat a trim, even when Windows already reclaimed the pages.
+        return resident > residentThreshold;
+    }
+    void check() {
+        if (!deadline) return;
+        const auto now = GetTickCount64();
+        if (now >= deadline) {
+            deadline = 0;
+            return;
+        }
+        // Workers usually retire near 30 s. Probing earlier faults the counter
+        // pages back in for most of startup, even after a successful idle trim.
+        if (deadline - now > lifetimeMs - firstCheckMs) return;
+        if (!settled || active || menuUp || monitorWorker.busy()) return;
+        PROCESS_MEMORY_COUNTERS_EX m = {};
+        if (!sample(m))
+            deadline = 0;
+        else if (due(m.PrivateUsage, m.WorkingSetSize))
+            K32EmptyWorkingSet(GetCurrentProcess());
+    }
+};
 void finishIdle() {
     trimRequested = false;
     if (active || menuUp) return;
@@ -200,27 +238,33 @@ void finishIdle() {
         idleLater();
         return;
     }
-    idleBudget = residentBudget(idleKiB);
+    settled = true;
     K32EmptyWorkingSet(GetCurrentProcess());
 }
-void leave() {
+#include "panel-batch.h"
+void leave(bool keepPad = false) {
+    panelBatch.flush();
     cancelLabelTimer();
     lastLabel = 0;
     cancelPowerCheck();
     cancelDisplaySteps();
-    idleLater();
+    if (!menuUp) idleLater();
     active = false;
     KillTimer(owner, hoverTimer);
-    ShowWindow(pad, SW_HIDE);
-    ShowWindow(meter, SW_HIDE);
+    // A pointer menu may completely cover the label. Layout checks before showing it.
+    if (!keepPad) {
+        ShowWindow(pad, SW_HIDE);
+        ShowWindow(meter, SW_HIDE);
+    }
     scroll = {};
 }
 struct Bounds {
     int w, h, corner;
 };
-Bounds meterShape, menuShape;
+Bounds meterShape, menuShape, powerShape;
+HWND powerWindow;
 void roundWindow(HWND h, int w, int height, int corner) {
-    auto& saved = h == meter ? meterShape : menuShape;
+    auto& saved = h == meter ? meterShape : h == powerWindow ? powerShape : menuShape;
     if (saved.w == w && saved.h == height && saved.corner == corner) return;
     HRGN region = CreateRoundRectRgn(0, 0, w + 1, height + 1, corner, corner);
     if (!region) return;
@@ -229,22 +273,42 @@ void roundWindow(HWND h, int w, int height, int corner) {
     else
         DeleteObject(region);
 }
+// Let the compositor keep a fully opaque popup surface between repaints.
+// Keep the ordinary GDI window if layering is unavailable.
+void preparePopup(HWND h) {
+    if (!h) return;
+    const auto style = GetWindowLongPtrW(h, GWL_EXSTYLE);
+    if (!SetWindowLongPtrW(h, GWL_EXSTYLE, style | WS_EX_LAYERED)) return;
+    if (!SetLayeredWindowAttributes(h, 0, 255, LWA_ALPHA))
+        SetWindowLongPtrW(h, GWL_EXSTYLE, style);
+}
 void showInput(const RECT& r) {
     SetWindowPos(pad, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top,
                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
-void hover() {
+void hover(const RECT* prior = nullptr) {
     if (active || menuUp) return;
-    resumeWork();
     POINT p = {};
-    if (!GetCursorPos(&p) || !area(box) || !PtInRect(&box, p)) return;
+    // A wheel dismissal immediately reuses the menu anchor. Normal hover asks Explorer.
+    if (prior) box = *prior;
+    if (!GetCursorPos(&p) || (!prior && !area(box)) || !PtInRect(&box, p)) {
+        resumeWork(); // Reclaim pages even if the pointer already left.
+        return;
+    }
+    // A successful hover owns its own timer. Do not arm an idle timer only to cancel it.
+    settled = trimRequested = false;
     KillTimer(owner, idleTimer);
     active = true;
     scroll = {};
-    showInput(box);
-    update(readPanel());
+    if (!prior || !IsWindowVisible(pad)) showInput(box);
+    // Wheel dismissal reads the LCD in scrollBrightness. At zero the swipe
+    // tail can be suppressed, so check for hardware-key changes here too.
+    if (!prior || level <= 0 || !usingInternalPanel()) update(readPanel());
     MONITORINFO mi = {sizeof(mi)};
-    GetMonitorInfoW(MonitorFromRect(&box, MONITOR_DEFAULTTONEAREST), &mi);
+    if (!GetMonitorInfoW(MonitorFromRect(&box, MONITOR_DEFAULTTONEAREST), &mi)) {
+        leave();
+        return;
+    }
     int dpi = GetDpiForWindow(pad), w = MulDiv(level < 0 ? 180 : 128, dpi, 96), h = MulDiv(31, dpi, 96);
     int x =
         clamp(int(box.left + box.right - w) / 2, int(mi.rcWork.left + 8), int(mi.rcWork.right - w - 8));
@@ -252,7 +316,14 @@ void hover() {
     if (y < mi.rcWork.top)
         y = box.bottom + 10;
     roundWindow(meter, w, h, h / 4);
-    SetWindowPos(meter, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    RECT label;
+    if (prior && IsWindowVisible(meter) && GetWindowRect(meter, &label) &&
+        label.left == x && label.top == y && label.right == x + w && label.bottom == y + h) {
+        InvalidateRect(meter, nullptr, FALSE);
+    } else if (!SetWindowPos(meter, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW)) {
+        leave();
+        return;
+    }
     TRACKMOUSEEVENT track = {sizeof(track), TME_LEAVE, pad, 0};
     TrackMouseEvent(&track);
     firstHoverCheck = true;
@@ -272,24 +343,34 @@ void paint() {
     HFONT font = labelFont.forDpi(12, GetDpiForWindow(meter));
     auto prior = SelectObject(dc, font);
     wchar_t label[40] = L"Use display settings";
-    if (level >= 0)
-        Text(label).write(L"Brightness: ", level, L"%");
+    const int shown = panelBatch.preview();
+    if (shown >= 0)
+        Text(label).write(L"Brightness: ", shown, L"%");
     SetTextAlign(dc, TA_CENTER | TA_TOP);
     drawLabel(dc, w / 2, (h - labelFont.line(dc)) / 2, ETO_OPAQUE | ETO_CLIPPED, &rc, label,
               lstrlenW(label), nullptr);
     SelectObject(dc, prior);
     EndPaint(meter, &ps);
 }
-bool starts() {
+Registry::Reader startupSetting = {};
+bool readStartup() {
     wchar_t saved[MAX_PATH + 3] = {}, file[MAX_PATH] = {};
     DWORD bytes = sizeof(saved);
-    if (Registry().read(run, name, RRF_RT_REG_SZ, saved, &bytes) != ERROR_SUCCESS) return false;
+    LONG result = startupSetting.read(run, name, saved, &bytes);
+    if (result != ERROR_SUCCESS) return false;
     DWORD length = GetModuleFileNameW(nullptr, file, MAX_PATH);
     if (!length || length >= MAX_PATH) return false;
-    if (saved[0] != L'"') return lstrcmpiW(saved, file) == 0;
+    if (saved[0] != L'"') return sameText(saved, file) || lstrcmpiW(saved, file) == 0;
     if (saved[length + 1] != L'"' || saved[length + 2]) return false;
     saved[length + 1] = 0;
-    return lstrcmpiW(saved + 1, file) == 0;
+    return sameText(saved + 1, file) || lstrcmpiW(saved + 1, file) == 0;
+}
+bool starts() {
+    if (startupSetting.current()) return startupSetting.cached;
+    // Arm before reading. A racing write leaves the notification pending.
+    startupSetting.arm();
+    startupSetting.cached = readStartup();
+    return startupSetting.cached;
 }
 void toggleStartup() {
     wchar_t file[MAX_PATH];
@@ -301,8 +382,10 @@ void toggleStartup() {
     wchar_t cmd[MAX_PATH + 3];
     Text(cmd).write(L"\"", file, L"\"");
     Registry registry;
-    LONG err = starts() ? registry.remove(run, name)
-                        : registry.write(run, name, REG_SZ, cmd, DWORD((length + 3) * sizeof(wchar_t)));
+    const bool enabled = readStartup();
+    LONG err = enabled ? registry.remove(run, name)
+                       : registry.write(run, name, REG_SZ, cmd, DWORD((length + 3) * sizeof(wchar_t)));
+    if (!err) startupSetting.cached = !enabled;
     if (err)
         MessageBoxW(owner, L"Couldn't update startup settings.", name, MB_OK);
 }
@@ -324,7 +407,7 @@ void releaseUnusedHeapPages() {
 // Hover has its own timer. While hidden, only the icon needs to catch up.
 constexpr UINT lcdSyncTimer = 12;
 constexpr UINT lcdSyncMs = 3000;
-void checkLcd() {
+BW_IDLE void checkLcd() {
     if (!usingInternalPanel() || menuUp || GetTickCount64() - scroll.last < 500) return;
     int b = panel();
     // An earlier NIM_MODIFY may have failed even if the LCD value is unchanged.
@@ -346,17 +429,22 @@ void scrollBrightness(int delta) {
     // Hardware keys can change brightness after hover. Read once on the first
     // step and reuse its policy if this same event needs to write to the LCD.
     const auto now = GetTickCount64();
+    const bool internal = usingInternalPanel();
+    if (!internal) panelBatch.cancel();
     const bool stale = level < 0 || now - readTime > lcdSyncMs;
     PanelReading fresh;
-    int current = level;
-    if (usingInternalPanel() && (stale || scroll.newBurst(now))) {
+    int current = panelBatch.preview();
+    if (!panelBatch.pending && internal && (stale || scroll.newBurst(now))) {
         if (!fresh.read()) {
             update(-1);
             requestRecovery();
             return;
         }
+        // A precision touchpad may need several messages to form a step.
+        // Learn the levels on the first reading, while this event owns it.
+        fresh.probeLevels();
         current = fresh.value;
-    } else if (stale) {
+    } else if (stale && !panelBatch.pending) {
         update(readPanel());
         current = level;
     }
@@ -376,12 +464,13 @@ void scrollBrightness(int delta) {
     const bool atMinimum = current == 0 && delta < 0;
     int target = scroll.apply(delta, now, current, atMinimum && fromTouchpad());
     if (target == current || target == showPower) {
-        if (current != level)
+        if (!panelBatch.pending && current != level)
             update(current);
         if (target == showPower && powerMenuReady())
             popup(MenuPage::Sleep);
         return;
     }
+    if (internal && panelBatch.defer(target, fresh.value)) return;
     int applied = fresh.value >= 0 ? fresh.write(target) : writePanelValue(target);
     update(applied);
     if (applied < 0)
@@ -403,7 +492,7 @@ void checkHover() {
     }
 }
 
-void handleTimer(UINT_PTR timer) {
+BW_IDLE void handleTimer(UINT_PTR timer) {
     // Routine LCD polling should never raise the idle working-set limit.
     if (timer == lcdSyncTimer) {
         if (fluxTimerFailed)
@@ -483,7 +572,11 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         const bool trayRestart = taskbar && msg == taskbar;
-        if ((idleBudget || trimRequested) &&
+        if (msg == WM_DISPLAYCHANGE || (msg == WM_ENDSESSION && wp) ||
+            (msg == WM_POWERBROADCAST && (wp == PBT_APMSUSPEND || wp == PBT_APMRESUMEAUTOMATIC)))
+            panelBatch.cancel();
+        if (msg == WM_CLOSE) panelBatch.flush();
+        if ((settled || trimRequested) &&
             (msg == WM_CLOSE || msg == WM_ENDSESSION || msg == WM_TIMECHANGE || msg == WM_DISPLAYCHANGE ||
              msg == WM_POWERBROADCAST || msg == WM_FONTCHANGE || msg == MonitorWorker::completion ||
              trayRestart))
@@ -566,6 +659,25 @@ void initializeBrightness() {
     }
 }
 
+BW_IDLE void runMessageLoop() {
+    StartupCleanup startup;
+    startup.begin();
+    MSG msg;
+    while (panelBatch.nextMessage(msg)) {
+        if (msg.message == WM_TIMER && msg.hwnd == owner && msg.wParam == lcdSyncTimer && !msg.lParam) {
+            // Only the owner's callback-free LCD check can bypass normal dispatch.
+            startup.check();
+            handleTimer(lcdSyncTimer);
+        } else {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        // Finish the idle transition after the timer handler unwinds.
+        if (trimRequested)
+            finishIdle();
+    }
+}
+
 int runApp(HINSTANCE instance, const wchar_t* cmd) {
     initializeDefaults();
     if (sameText(cmd, L"--displays")) {
@@ -606,8 +718,9 @@ int runApp(HINSTANCE instance, const wchar_t* cmd) {
     if (!owner || !pad || !meter || !SetLayeredWindowAttributes(pad, 0, 2, LWA_ALPHA)) return 2;
     for (int i = 0; i < 4; i++)
         icons[i] = sun(i);
+    Registry shared;
     DWORD n = sizeof(step), pref = 5;
-    if (!Registry().read(prefs, L"Step", RRF_RT_REG_DWORD, &pref, &n) && validStep(pref))
+    if (!shared.read(prefs, L"Step", RRF_RT_REG_DWORD, &pref, &n) && validStep(pref))
         step = pref;
     taskbar = RegisterWindowMessageW(L"TaskbarCreated");
     initializeBrightness();
@@ -617,11 +730,14 @@ int runApp(HINSTANCE instance, const wchar_t* cmd) {
     } else {
         DWORD flag = 0;
         n = sizeof flag;
-        flux = Registry().read(prefs, L"Flux", RRF_RT_REG_DWORD, &flag, &n) == ERROR_SUCCESS && flag == 1;
+        flux = shared.read(prefs, L"Flux", RRF_RT_REG_DWORD, &flag, &n) == ERROR_SUCCESS && flag == 1;
         addTray();
         schedule();
+        shared.openReader(startupSetting, run);
+        if (startupSetting.changed) starts();
         // Set up the two common shapes after Flux. Any change in size or DPI
         // replaces the corresponding region when its window next opens.
+        preparePopup(meter);
         initLite({});
         int dpi = GetDpiForWindow(pad);
         int height = MulDiv(31, dpi, 96);
@@ -629,6 +745,9 @@ int runApp(HINSTANCE instance, const wchar_t* cmd) {
         if (liteWindow)
             roundWindow(liteWindow, MulDiv(202, dpi, 96),
                         3 * MulDiv(8, dpi, 96) + 10 * MulDiv(23, dpi, 96), MulDiv(10, dpi, 96));
+        if (powerWindow)
+            roundWindow(powerWindow, MulDiv(130, dpi, 96),
+                        MulDiv(8, dpi, 96) + 2 * MulDiv(23, dpi, 96), MulDiv(10, dpi, 96));
         prepareFonts();
         RECT r = {};
         area(r);
@@ -638,30 +757,19 @@ int runApp(HINSTANCE instance, const wchar_t* cmd) {
         SetWindowTextW(owner, title);
         releaseUnusedHeapPages();
         SetTimer(owner, lcdSyncTimer, lcdSyncMs, nullptr);
-        residentBudget(activeKiB);
+        if (!residentBudget(activeKiB))
+            SetProcessWorkingSetSizeEx(GetCurrentProcess(), 80u * 1024, activeKiB * 1024,
+                                       QUOTA_LIMITS_HARDWS_MAX_DISABLE);
         SetTimer(owner, idleTimer, 1500, nullptr);
-        // Reuse the LCD timer for one cleanup opportunity after startup workers retire.
-        unsigned startupTicks = 11;
-        MSG msg;
-        while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-            if (msg.message == WM_TIMER && msg.hwnd == owner && msg.wParam == lcdSyncTimer && !msg.lParam) {
-                // Only the owner's callback-free LCD check can bypass normal dispatch.
-                if (startupTicks && --startupTicks == 0 && idleBudget && !active && !menuUp &&
-                    !monitorWorker.busy())
-                    K32EmptyWorkingSet(GetCurrentProcess());
-                handleTimer(lcdSyncTimer);
-            } else {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-            // Finish the idle transition after the timer handler unwinds.
-            if (trimRequested)
-                finishIdle();
-        }
+        runMessageLoop();
+        panelBatch.close();
         KillTimer(owner, lcdSyncTimer);
         notifyTray(NIM_DELETE);
     }
+    startupSetting.reset();
     releaseDisplays();
+    if (powerWindow)
+        DestroyWindow(powerWindow);
     if (liteWindow)
         DestroyWindow(liteWindow);
     labelFont.reset();
@@ -689,6 +797,8 @@ bool mayHaveArguments(const wchar_t* command) {
 }
 
 extern "C" void entry() {
+    // Limit the startup working set until the normal hover and menu budgets take over.
+    residentBudget(2600);
     const wchar_t* command = GetCommandLineW();
     int argc = 0;
     LPWSTR* args = nullptr;

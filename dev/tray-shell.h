@@ -5,14 +5,21 @@
 // the no-CRT entry point. Never keep a function pointer across close().
 struct ShellModule {
     HMODULE dll;
+    decltype(&Shell_NotifyIconGetRect) rectangle;
     template <class Fn> Fn get(const char* name) {
         if (!dll)
             dll = LoadLibraryExW(L"shell32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         return dll ? systemProc<Fn>(dll, name) : nullptr;
     }
+    // Cache only the entry point. Each hover still checks Explorer's live position.
+    bool area(const NOTIFYICONIDENTIFIER& id, RECT& r) {
+        if (!rectangle) rectangle = get<decltype(rectangle)>("Shell_NotifyIconGetRect");
+        return rectangle && SUCCEEDED(rectangle(&id, &r)) && !IsRectEmpty(&r);
+    }
     void close() {
         auto old = dll;
         dll = nullptr;
+        rectangle = nullptr;
         if (old)
             FreeLibrary(old);
     }

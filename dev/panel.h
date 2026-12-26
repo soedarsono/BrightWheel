@@ -33,6 +33,11 @@ struct PanelLevels {
             include(levels[i]);
     }
 
+    // Only combine steps when every intermediate percentage is a real level.
+    bool continuous() const {
+        return supported[0] == MAXDWORD && supported[1] == MAXDWORD && supported[2] == MAXDWORD &&
+               (supported[3] & 31u) == 31u;
+    }
     int target(int current, int requested) const {
         if (current < 0 || current > 100 || requested < 0 || requested > 100) return -1;
         if (!any || supports(requested) || current == requested) return requested;
@@ -68,36 +73,21 @@ void releaseLcd() {
 // this event. Never retain a policy across wheel messages or replay a write.
 struct PanelReading {
     DISPLAY_BRIGHTNESS state = {};
+    bool probed = false;
     int value = -1;
 
-    bool read() {
-        for (int attempt = 0; attempt < 2; ++attempt) {
-            if (!lcdCache) {
-                HANDLE handle = openLcd();
-                if (handle == INVALID_HANDLE_VALUE) return false;
-                lcdCache = handle;
-            }
-            DWORD bytes = 0;
-            if (!DeviceIoControl(lcdCache, IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS, nullptr, 0,
-                                 &state, sizeof state, &bytes, nullptr) || bytes < sizeof state) {
-                releaseLcd();
-                continue;
-            }
-            if (state.ucDisplayPolicy != DISPLAYPOLICY_AC && state.ucDisplayPolicy != DISPLAYPOLICY_DC) {
-                SYSTEM_POWER_STATUS power = {};
-                bool ac = GetSystemPowerStatus(&power) && power.ACLineStatus == 1;
-                state.ucDisplayPolicy = ac ? DISPLAYPOLICY_AC : DISPLAYPOLICY_DC;
-            }
-            value = state.ucDisplayPolicy == DISPLAYPOLICY_AC ? state.ucACBrightness : state.ucDCBrightness;
-            if (value <= 100) return true;
-            releaseLcd();
-            return false;
-        }
-        return false;
+    bool read();
+
+    // Choosing a timing policy and writing a step can use the same reading.
+    // A failed probe can retry on a later step, never twice on this one.
+    void probeLevels() {
+        if (probed) return;
+        probed = true;
+        panelLevels.query(lcdCache);
     }
 
     int write(int requested) {
-        panelLevels.query(lcdCache);
+        probeLevels();
         int target = panelLevels.target(value, requested);
         if (target < 0) return -1;
         if (state.ucDisplayPolicy == DISPLAYPOLICY_AC)
@@ -113,7 +103,35 @@ struct PanelReading {
     }
 };
 
-int panel(int target = -1) {
+BW_IDLE bool PanelReading::read() {
+    probed = false;
+    value = -1;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (!lcdCache) {
+            HANDLE handle = openLcd();
+            if (handle == INVALID_HANDLE_VALUE) return false;
+            lcdCache = handle;
+        }
+        DWORD bytes = 0;
+        if (!DeviceIoControl(lcdCache, IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS, nullptr, 0,
+                             &state, sizeof state, &bytes, nullptr) || bytes < sizeof state) {
+            releaseLcd();
+            continue;
+        }
+        if (state.ucDisplayPolicy != DISPLAYPOLICY_AC && state.ucDisplayPolicy != DISPLAYPOLICY_DC) {
+            SYSTEM_POWER_STATUS power = {};
+            bool ac = GetSystemPowerStatus(&power) && power.ACLineStatus == 1;
+            state.ucDisplayPolicy = ac ? DISPLAYPOLICY_AC : DISPLAYPOLICY_DC;
+        }
+        value = state.ucDisplayPolicy == DISPLAYPOLICY_AC ? state.ucACBrightness : state.ucDCBrightness;
+        if (value <= 100) return true;
+        releaseLcd();
+        return false;
+    }
+    return false;
+}
+
+BW_IDLE int panel(int target = -1) {
     PanelReading current;
     if (!current.read()) return -1;
     return target >= 0 && target <= 100 ? current.write(target) : current.value;

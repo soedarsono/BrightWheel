@@ -236,14 +236,19 @@ void popup(MenuPage page, bool keyboard = false) {
     if (menuUp) return;
     resumeWork();
     RECT r = {};
-    const bool anchored = area(r);
+    POINT cursor;
+    // Keep the verified pad while the pointer is inside it. The menu watchdog
+    // still checks the Explorer rectangle and cancels on a tray move.
+    const bool reuse = active && !keyboard && GetCursorPos(&cursor) && PtInRect(&box, cursor);
+    if (reuse) r = box;
+    const bool anchored = reuse || area(r);
     if (!anchored) {
         POINT p = {};
         if (!GetCursorPos(&p)) return;
         r = {p.x, p.y, p.x + 1, p.y + 1};
     }
     menuUp = true;
-    leave();
+    leave(reuse);
     for (;;) {
         session = {};
         session.anchor = r;
@@ -251,8 +256,11 @@ void popup(MenuPage page, bool keyboard = false) {
         if (keyboard) session.keyboardInput();
         session.powerPage = page != MenuPage::Settings;
         int item = liteTrack(r, page);
-        if (item < 0)
+        if (item < 0) {
+            ShowWindow(pad, SW_HIDE);
+            ShowWindow(meter, SW_HIDE);
             item = trackNativeMenu(r, page);
+        }
         if (item == MenuId::more) {
             page = MenuPage::More;
             continue;
@@ -264,15 +272,18 @@ void popup(MenuPage page, bool keyboard = false) {
     menuUp = false;
     const int delta = session.wheel;
     session = {};
-    idleLater();
     if (delta) {
-        hover();
+        hover(reuse ? &r : nullptr);
         if (active) {
             if (delta < 0 && level == 0) {
                 scroll.dismissed = true;
                 scroll.last = GetTickCount64();
             }
             SendMessageW(pad, WM_MOUSEWHEEL, MAKEWPARAM(0, delta), 0);
+        } else {
+            ShowWindow(pad, SW_HIDE);
+            ShowWindow(meter, SW_HIDE);
         }
     }
+    if (!active) idleLater();
 }

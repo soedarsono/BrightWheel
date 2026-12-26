@@ -4,7 +4,7 @@ A source-only companion to the [C++ release](../BrightWheel.cpp) for Windows 11 
 
 ## Follow one scroll
 
-[Compare the same gesture in C++ and Rust](../README.md#follow-one-scroll). C++ checks for hardware key changes on a timer and groups rapid label redraws. Rust listens for Windows power notifications and lets Windows combine paint requests.
+[Compare the same gesture in C++ and Rust](../README.md#follow-one-scroll). This learning implementation uses power notifications and writes built-in brightness directly. The release uses a periodic LCD check, a [coalescing queue](../panel-batch.h) and separate reusable popup windows. The [engineering notes](../ENGINEERING.md) explain the trade-offs. Measurements of the C++ executable apply only to that build.
 
 Start at `hover` in [tray.rs](src/tray.rs). It places a transparent input window over the sun. When Windows sends that window a wheel event, `wheel` in [main.rs](src/main.rs) accumulates small touchpad deltas into brightness steps. `Displays::write` in [display.rs](src/display.rs) applies the new level. Back in `tray::update`, the percentage label and icon reflect the result.
 

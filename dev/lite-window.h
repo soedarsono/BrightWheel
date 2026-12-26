@@ -1,6 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
-// Reuse one borderless window for settings, display selection and power.
+// Keep the two common menu sizes ready. A single window remains sufficient on failure.
+// The label can stay in place only under opaque menu pixels. A conservative
+// diagonal inside each rounded corner keeps this check independent of GDI.
+bool coversLabel(RECT r, int x, int y, int width, int height, int radius) {
+    auto smaller = [](LONG a, LONG b) { return a < b ? a : b; };
+    LONG dx = smaller(r.left - x, x + width - r.right);
+    LONG dy = smaller(r.top - y, y + height - r.bottom);
+    return dx >= 0 && dy >= 0 && dx + dy >= radius;
+}
+
 struct LitePopup {
     HWND h;
     bool picker = false;
@@ -78,10 +87,22 @@ struct LitePopup {
         int y = icon.top - height - 2;
         if (y < work.top)
             y = clamp(icon.bottom + 2, work.top, work.bottom - height);
-        roundWindow(h, width, height, units(10));
+        const int corner = units(10);
+        roundWindow(h, width, height, corner);
+        if (meter && IsWindowVisible(meter)) {
+            RECT label;
+            if (!GetWindowRect(meter, &label) || !coversLabel(label, x, y, width, height, (corner + 1) / 2))
+                ShowWindow(meter, SW_HIDE);
+        }
         down = hot = -1;
         scrollTop = 0;
-        SetWindowPos(h, HWND_TOPMOST, x, y, width, height, SWP_SHOWWINDOW);
+        // Focus is acquired explicitly in liteTrack, after positioning.
+        if (!SetWindowPos(h, HWND_TOPMOST, x, y, width, height,
+                          SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING)) {
+            done = true;
+            result = -1;
+            return;
+        }
         InvalidateRect(h, nullptr, FALSE);
     }
     void activate(int i) {
@@ -150,6 +171,7 @@ struct LitePopup {
         RECT bounds;
         GetClientRect(h, &bounds);
         FillRect(dc, &bounds, GetSysColorBrush(COLOR_MENU));
+        auto oldFont = SelectObject(dc, menuFont.forDpi(13, dpi));
         int y = units(4) - scrollTop;
         for (int i = 0; i < count(); ++i) {
             int bottom = y + rowHeight(i);
@@ -179,6 +201,7 @@ struct LitePopup {
             }
             y = bottom;
         }
+        SelectObject(dc, oldFont);
         EndPaint(h, &ps);
     }
 };
@@ -260,6 +283,12 @@ void initLite(RECT anchor) {
         liteWindow =
             CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"BrightWheel settings", WS_POPUP,
                             anchor.left, anchor.top, 0, 0, owner, nullptr, wc.hInstance, nullptr);
+    if (liteWindow && !powerWindow)
+        powerWindow =
+            CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"BrightWheel power", WS_POPUP,
+                            anchor.left, anchor.top, 0, 0, owner, nullptr, wc.hInstance, nullptr);
+    preparePopup(liteWindow);
+    preparePopup(powerWindow);
 }
 int liteTrack(RECT anchor, MenuPage page = MenuPage::Settings) {
     if (!liteWindow)
@@ -269,12 +298,13 @@ int liteTrack(RECT anchor, MenuPage page = MenuPage::Settings) {
         return -1;
     }
     LitePopup view = {};
-    view.h = liteWindow;
+    view.h = powerWindow && page != MenuPage::Settings ? powerWindow : liteWindow;
     view.icon = anchor;
     view.dpi = GetDpiForWindow(pad);
     if (!view.dpi)
         view.dpi = 96;
-    SetWindowTextW(view.h, page != MenuPage::Settings ? L"BrightWheel power" : L"BrightWheel settings");
+    if (!powerWindow)
+        SetWindowTextW(view.h, page != MenuPage::Settings ? L"BrightWheel power" : L"BrightWheel settings");
     liteActive = &view;
     view.layout();
     if (view.done || !SetTimer(view.h, 1, 100, nullptr)) {
@@ -283,7 +313,7 @@ int liteTrack(RECT anchor, MenuPage page = MenuPage::Settings) {
     }
     if (!view.done) {
         // Keep the existing wheel target over the icon while the label is hidden.
-        if (pad)
+        if (pad && !IsWindowVisible(pad))
             showInput(anchor);
         SetForegroundWindow(view.h);
         SetFocus(view.h);
@@ -309,10 +339,17 @@ int liteTrack(RECT anchor, MenuPage page = MenuPage::Settings) {
     liteActive = nullptr;
     if (GetCapture() == view.h)
         ReleaseCapture();
-    if (pad)
-        ShowWindow(pad, SW_HIDE);
+    // Only a vertical wheel action over the icon immediately resumes hover.
+    if (!menuUp || !session.wheel) {
+        if (pad) ShowWindow(pad, SW_HIDE);
+        if (meter && IsWindowVisible(meter)) ShowWindow(meter, SW_HIDE);
+    }
     KillTimer(view.h, 1);
+    // Hiding without activation can leave keyboard focus on an invisible window.
     ShowWindow(view.h, SW_HIDE);
+    // Windows can keep flashing a background popup after it was hidden.
+    FLASHWINFO stop = {sizeof(stop), view.h, FLASHW_STOP, 0, 0};
+    FlashWindowEx(&stop);
     rowArena.reset();
     return view.result;
 }
