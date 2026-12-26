@@ -40,11 +40,16 @@ static FARPROC WINAPI lookup(HMODULE lib, LPCSTR name) {
 }
 static unsigned limited, resumed;
 static bool denySpawn;
+static HANDLE childExit;
 static BOOL WINAPI create(LPCWSTR app, LPWSTR command, LPSECURITY_ATTRIBUTES proc,
                           LPSECURITY_ATTRIBUTES thread, BOOL inherit, DWORD flags, LPVOID env,
                           LPCWSTR cwd, LPSTARTUPINFOW si, LPPROCESS_INFORMATION child) {
     if (denySpawn) return FALSE;
-    return CreateProcessW(app, command, proc, thread, inherit, flags, env, cwd, si, child);
+    if (!CreateProcessW(app, command, proc, thread, inherit, flags, env, cwd, si, child)) return FALSE;
+    // The tray closes its handles as soon as it resumes the helper. Keep a
+    // test-only handle so the runner can wait for the executable to be released.
+    childExit = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, child->dwProcessId);
+    return TRUE;
 }
 static BOOL WINAPI limit(HANDLE process, SIZE_T low, SIZE_T high, DWORD flags) {
     if (process != GetCurrentProcess() && high <= 2304 * 1024 &&
@@ -99,14 +104,17 @@ int main(int argc, char** argv) {
     if (!ready || !SetEnvironmentVariableW(L"BRIGHTWHEEL_TEST_READY", name)) return 4;
     // The first process launch can lazily initialize Win32 handles.
     DWORD before = 0, after = 0;
-    bool launched = true;
+    bool launched = false;
     for (int i = 0; i < 4; ++i) {
         ResetEvent(ready);
         executeMenuCommand(MenuId::displaySettings);
-        if (inlineLaunch || WaitForSingleObject(ready, 5000) != WAIT_OBJECT_0) {
-            launched = false;
-            break;
-        }
+        DWORD code = 1;
+        launched = childExit && WaitForSingleObject(childExit, 5000) == WAIT_OBJECT_0 &&
+                   GetExitCodeProcess(childExit, &code) && code == 0 &&
+                   WaitForSingleObject(ready, 0) == WAIT_OBJECT_0;
+        if (childExit) CloseHandle(childExit);
+        childExit = nullptr;
+        if (!launched || inlineLaunch) break;
         if (!GetProcessHandleCount(GetCurrentProcess(), &after)) return 5;
         if (i == 0) before = after;
     }
