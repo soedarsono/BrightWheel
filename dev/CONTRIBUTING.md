@@ -13,8 +13,6 @@ Start with the [build instructions](README.md#build-and-test). Keep changes focu
 | [Menu rows](choices.h), [popup](lite-window.h) and [command handling](menus.h) | `prepareChoices`, `popup`, `executeMenuCommand` |
 | [Windows messages and lifecycle](BrightWheel.cpp) | `proc`, `runApp`, `entry` |
 
-For the Rust equivalents, see the [mirror guide](rust-mirror/).
-
 ## Before submitting a change
 
 - Build from a clean copy. Keep machine-specific paths, local build outputs, generated libraries, logs and screenshots containing personal information out of commits.

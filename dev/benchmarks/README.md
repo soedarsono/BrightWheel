@@ -1,6 +1,6 @@
 # BrightWheel benchmarks
 
-These measurements cover the [C++ release and Rust mirror at fccaadf](https://github.com/soedarsono/BrightWheel/tree/fccaadf673036c936ace40fbc920decfef20471f) on one Windows 11 x64 laptop. The built-in display was selected, Flux was on during its neutral daylight period, and the scroll step was 5%. The installer ships C++.
+These measurements cover the [C++ release and former Rust prototype at fccaadf](https://github.com/soedarsono/BrightWheel/tree/fccaadf673036c936ace40fbc920decfef20471f) on one Windows 11 x64 laptop. The built-in display was selected, Flux was on during its neutral daylight period, and the scroll step was 5%. The Rust results are historical. The project now ships and maintains only C++.
 
 ## How to read the numbers
 

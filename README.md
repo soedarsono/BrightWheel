@@ -34,7 +34,7 @@ For external monitors, enable **DDC/CI** in the monitor's own menu.
 
 ## Low-RAM & Efficient CPU Design
 
-BrightWheel reuses its menus and brightness label, then releases memory after a pause. With Flux on, the **C++ release** used **40 KiB of private RAM at idle** after launch. When we replayed the same gestures in both builds, C++ used **60% fewer CPU cycles** and recorded **82% fewer page faults** than the Rust mirror. Rust used fewer cycles and had fewer faults at startup.
+BrightWheel reuses its menus and brightness label, then releases memory after a pause. With Flux on, the **C++ release** used **40 KiB of private RAM at idle** after launch. When we replayed the same gestures in both builds, C++ used **60% fewer CPU cycles** and recorded **82% fewer page faults** than the retired Rust prototype. Rust used fewer cycles and had fewer faults at startup.
 
 | Test | Build | Peak RAM | Idle RAM | Peak private commit | CPU cycles | Page faults |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
