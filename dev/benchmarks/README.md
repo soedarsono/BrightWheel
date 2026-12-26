@@ -1,6 +1,6 @@
 # BrightWheel benchmarks
 
-These measurements cover the [C++ release and former Rust prototype at fccaadf](https://github.com/soedarsono/BrightWheel/tree/fccaadf673036c936ace40fbc920decfef20471f) on one Windows 11 x64 laptop. The built-in display was selected, Flux was on during its neutral daylight period, and the scroll step was 5%. The Rust results are historical. The project now ships and maintains only C++.
+These measurements cover the [C++ release and Rust mirror at fccaadf](https://github.com/soedarsono/BrightWheel/tree/fccaadf673036c936ace40fbc920decfef20471f) on one Windows 11 x64 laptop. The built-in display was selected, Flux was on during its neutral daylight period, and the scroll step was 5%. The installer ships C++.
 
 ## How to read the numbers
 
@@ -30,5 +30,11 @@ The harness checked the brightness targets and menu visibility. It used real Win
 For each launch, add both bursts’ cycles and faults, take the larger active RAM sample, and use the second burst’s final commit high-water mark and idle reading after 5.3 seconds. Then take the median of each metric across the six launches. The \`peakSinceStart\` column includes replay startup and both bursts. Counters do not include the separate sampler’s CPU work. Some other tests ran concurrently.
 
 The first Settings opening accounted for a median **54 faults in C++ and 948 in Rust**. Rust needed fewer faults during normal startup. The two builds differ in their menu, heap, startup and display strategies, so these measurements cannot isolate the cost of a single choice.
+
+## C++ startup allowance
+
+[Startup data](startup-budget.csv) comes from a separate session with a verified warm tint. Each row covers 15 seconds in the real Windows tray with no interaction. Private RAM is sampled, including a median idle reading over the last five seconds. The peak total working set includes initialization before the program can request a limit. Tray readiness is the first observed nonempty icon rectangle.
+
+The `limit` series varies only the startup allowance in [the previous source](https://github.com/soedarsono/BrightWheel/tree/e1d87bb). In the `retest` series, the previous executable and the candidate shipped in this tree each ran four times. Median cycles fell from 47.91M to 42.30M and page faults from 5,585 to 3,903. Peak private RAM rose from 522 to 704 KiB. Both reached 40 KiB at early idle. Longer runs can rise above this as Windows starts background work. These small samples describe one laptop.
 
 [Earlier interaction experiments](interaction.csv) used different builds and timing. See the [engineering notes](../ENGINEERING.md) for context.

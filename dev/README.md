@@ -4,15 +4,15 @@
 
 ## Follow one scroll
 
-Start with a panel at 50% and a 5% step.
+The installer ships C++. The [Rust mirror](rust-mirror/) implements the same gesture with different Windows plumbing. Start with a panel at 50% and a 5% step.
 
-| What happens | C++ |
-| --- | --- |
-| Four +30 touchpad deltas make one +120 notch. | [`Scroll::ticks` and `scrollBrightness`](BrightWheel.cpp) |
-| The app previews 55% while it batches input on continuous LCDs. On a coarse panel it chooses a supported step. | [`PanelBatch`](panel-batch.h) and [`PanelLevels::target`](panel.h) |
-| The label shows the applied level. The sun stays in the same tier at 55%. | [`update` and `redrawLabel`](BrightWheel.cpp) |
+| What happens | C++ | Rust |
+| --- | --- | --- |
+| Four +30 touchpad deltas make one +120 notch. | [`Scroll::ticks` and `scrollBrightness`](BrightWheel.cpp) | [`Scroll::ticks` and `wheel`](rust-mirror/src/main.rs) |
+| C++ previews 55% while it batches closely spaced inputs on continuous LCDs. Rust writes directly. Both can choose a supported step on a coarse panel. | [`PanelBatch`](panel-batch.h) and [`PanelLevels::target`](panel.h) | [`nearest_level`](rust-mirror/src/display.rs) |
+| The label shows the applied level. The sun stays in the same tier at 55%. | [`update` and `redrawLabel`](BrightWheel.cpp) | [`update`](rust-mirror/src/tray.rs) |
 
-**Try a boundary case.** An external monitor is at 100%. Scroll up one step, then down one while a read is pending. The result should be 95%. Adding the steps first would give 100%. Compare [`PendingSteps`](displays.h) with the [replay test](tests/monitor-worker.cpp). The test runs without an external monitor.
+**Try a boundary case.** An external monitor is at 100%. Scroll up one step, then down one while a read is pending. The result should be 95%. Adding the steps first would give 100%. Compare `PendingSteps` in [C++](displays.h) and [Rust](rust-mirror/src/display.rs) with the [C++ replay test](tests/monitor-worker.cpp) and Rust’s `deferred_steps_match_replaying_each_step`. Both tests work without an external monitor.
 
 ## Build and test
 
@@ -32,9 +32,14 @@ $env:Path = "C:\msys64\mingw64\bin;$env:Path"
 
 ### Automated checks
 
-In the same PowerShell window, run `.\check.ps1`.
+Install [Rust](https://rustup.rs/), then use the same PowerShell window in `dev`.
 
-[Windows checks](../.github/workflows/windows.yml) runs this command on pushes and pull requests. It builds BrightWheel, verifies the DLL imports, and tests adaptive and standard Flux. The suites simulate hardware writes. They cover all 1,440 schedule minutes, Explorer restarting during a menu, and 1,500 native menu lifetimes with stable USER and GDI object counts.
+```powershell
+rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --component rustfmt,clippy
+.\check.ps1
+```
+
+[Windows checks](../.github/workflows/windows.yml) runs this command on pushes and pull requests. It builds both languages, checks Rust formatting and Clippy, verifies C++ imports, and tests adaptive and standard Flux. The suites simulate hardware writes. They cover all 1,440 schedule minutes, Explorer restarting during a menu, and 1,500 native menu lifetimes with stable USER and GDI object counts.
 
 ### Hardware checks
 
@@ -86,7 +91,7 @@ The laptop panel uses the LCD interface directly. External DDC/CI requests can t
 
 Switching displays discards superseded requests. An in-flight operation keeps its physical handle and library until it returns. During a rescan the worker takes ownership of the old inventory and closes it before enumerating replacements. The tray can close while a driver call finishes. No worker stays alive between bursts.
 
-The C++ worker uses fixed-size request and result storage. Completion messages carry no monitor pointer. [Worker synchronization](monitor-worker.h) · [Display operations](displays.h) · [Tray integration](BrightWheel.cpp)
+The C++ worker uses fixed-size request and result storage. Completion messages carry no monitor pointer. The Rust mirror transfers ownership of the monitor inventory under a mutex. [Worker synchronization](monitor-worker.h) · [Display operations](displays.h) · [Tray integration](BrightWheel.cpp) · [Rust implementation](rust-mirror/#how-the-rust-worker-runs)
 
 ### Original write-worker benchmark
 
