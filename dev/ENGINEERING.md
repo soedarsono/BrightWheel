@@ -57,7 +57,7 @@ A working-set trim asks Windows to evict resident pages. It cannot lower a peak 
 
 **Keep the idle path small.** The MinGW build groups the message loop, LCD timer work and several small helpers in a shared code section using [`BW_IDLE`](displays.h). This encourages adjacent placement. Inspect the linked image when compiler flags or toolchains change. The optimization depends on which pages the recurring path actually touches. The loop handles only the owner's callback-free LCD timer directly. Other windows, callbacks and nested menu loops keep normal dispatch.
 
-**Separate launch from interaction.** The C++ entry point requests up to 2,600 KiB of total working set during startup. After tray registration, Flux initialization and UI setup, the request becomes 1,000 KiB. Windows can decline a limit, and process creation begins before the entry point. A busy interaction, a process-lifetime peak and a settled sample describe different intervals.
+**Separate launch from interaction.** The C++ entry point requests up to 4,200 KiB of total working set during startup. After tray registration, Flux initialization and UI setup, the request becomes 1,000 KiB. Windows can decline a limit, and process creation begins before the entry point. A busy interaction, a process-lifetime peak and a settled sample describe different intervals.
 
 **Wait for a useful cleanup opportunity.** A quiet startup requests a trim at 1.5 seconds. Leaving the UI starts a 4.5-second delay. The handler records intent and the outer loop checks again before trimming. If the display worker is busy, cleanup waits. Repeated trimming during a gesture would turn the next message into a string of faults.
 

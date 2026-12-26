@@ -30,12 +30,13 @@ int strength(int m) {
 }
 MAGCOLOREFFECT tint(int k) {
     auto a = neutral();
+    const float units = static_cast<float>(k);
     if (k > 0) {
-        a.transform[1][1] -= .17f * k / 1000;
-        a.transform[2][2] -= .42f * k / 1000;
+        a.transform[1][1] -= .17f * units / 1000;
+        a.transform[2][2] -= .42f * units / 1000;
     } else {
-        a.transform[0][0] += .055f * k / 1000;
-        a.transform[1][1] += .025f * k / 1000;
+        a.transform[0][0] += .055f * units / 1000;
+        a.transform[1][1] += .025f * units / 1000;
     }
     return a;
 }

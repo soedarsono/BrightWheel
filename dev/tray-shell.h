@@ -6,10 +6,11 @@
 struct ShellModule {
     HMODULE dll;
     decltype(&Shell_NotifyIconGetRect) rectangle;
-    template <class Fn> Fn get(const char* name) {
+    decltype(&Shell_NotifyIconW) notify;
+    template <class Fn> Fn get(const char* exportName) {
         if (!dll)
             dll = LoadLibraryExW(L"shell32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        return dll ? systemProc<Fn>(dll, name) : nullptr;
+        return dll ? systemProc<Fn>(dll, exportName) : nullptr;
     }
     // Cache only the entry point. Each hover still checks Explorer's live position.
     bool area(const NOTIFYICONIDENTIFIER& id, RECT& r) {
@@ -20,6 +21,7 @@ struct ShellModule {
         auto old = dll;
         dll = nullptr;
         rectangle = nullptr;
+        notify = nullptr;
         if (old)
             FreeLibrary(old);
     }
@@ -27,16 +29,9 @@ struct ShellModule {
 ShellModule shell = {};
 
 bool sendTray(DWORD command, NOTIFYICONDATAW& data) {
-    // NIM_ADD can bring in extra shell dependencies that normal tray calls
-    // never use. Give it a short-lived reference. Keep the module obtained
-    // by NIM_SETVERSION for subsequent rectangle queries and icon changes.
-    // A reentrant callback cannot release the reference held by its caller.
-    ShellModule registration = {};
-    auto& api = command == NIM_ADD ? registration : shell;
-    auto fn = api.get<decltype(&Shell_NotifyIconW)>("Shell_NotifyIconW");
-    bool ok = fn && fn(command, &data) != FALSE;
-    registration.close();
-    return ok;
+    // Share a lookup while the module is open. A failed lookup is retryable.
+    if (!shell.notify) shell.notify = shell.get<decltype(shell.notify)>("Shell_NotifyIconW");
+    return shell.notify && shell.notify(command, &data);
 }
 
 void launchItem(HWND parent, const wchar_t* target, const wchar_t* args, int show) {

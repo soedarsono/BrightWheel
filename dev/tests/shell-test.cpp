@@ -62,16 +62,23 @@ int main() {
     assert(!sendTray(NIM_ADD, ni) && !opens && !closes);
     failOpen = false;
     failLookup = true;
-    assert(!sendTray(NIM_ADD, ni) && opens == 1 && closes == 1);
+    assert(!sendTray(NIM_ADD, ni));
     failLookup = false;
     failAdd = true;
-    assert(!sendTray(NIM_ADD, ni) && opens == 2 && closes == 2);
+    assert(!sendTray(NIM_ADD, ni));
     failAdd = false;
-    assert(sendTray(NIM_ADD, ni) && opens == 3 && closes == 3);
-    assert(sendTray(NIM_SETVERSION, ni) && opens == 4 && closes == 3);
+    assert(sendTray(NIM_ADD, ni));
+    // A successful registration should survive a failed second library load.
+    failOpen = true;
+    if (!sendTray(NIM_SETVERSION, ni)) {
+        puts("FAIL: version negotiation required reloading the shell");
+        return 1;
+    }
+    failLookup = true;
     for (int i = 0; i < 100; ++i)
         assert(sendTray(NIM_MODIFY, ni));
-    assert(sendTray(NIM_DELETE, ni) && opens == 4 && closes == 3 && calls == 104);
+    assert(sendTray(NIM_DELETE, ni) && calls == 104 && opens == closes + 1);
+    failOpen = false;
     NOTIFYICONIDENTIFIER id = {sizeof(id)};
     id.uID = 1;
     RECT observed{};
@@ -85,12 +92,15 @@ int main() {
     assert(!shell.area(id, observed) && rectLookups == 2);
     shell.close();
     shell.close();
-    assert(closes == 4 && !shell.rectangle);
+    assert(closes == opens && !shell.rectangle);
+    failLookup = true;
+    assert(!sendTray(NIM_MODIFY, ni)); // Do not call an export after unloading it.
+    failLookup = false;
     position = {20, 40, 52, 72};
     assert(shell.area(id, observed) && rectLookups == 3);
     shell.close();
-    assert(opens == 5 && closes == 5);
+    assert(opens == closes);
     puts("PASS: live tray rectangle, missed lookup, moved icon, empty rectangle, close and reopen");
-    puts("PASS: shell load failure, missing API, add retry, single startup release, cached updates, "
+    puts("PASS: shell load failure, missing API, add retry, version negotiation, cached updates, "
          "balanced close");
 }

@@ -7,9 +7,15 @@
 #include <initializer_list>
 static POINT cursor;
 static BOOL WINAPI localPoint(POINT* out) { *out = cursor; return TRUE; }
+static HWND blocked;
+static BOOL WINAPI position(HWND h, HWND after, int x, int y, int w, int height, UINT flags) {
+    return h != blocked && SetWindowPos(h, after, x, y, w, height, flags);
+}
+#define SetWindowPos position
 #define GetCursorPos localPoint
 #include "../BrightWheel.cpp"
 #undef GetCursorPos
+#undef SetWindowPos
 
 static void testCoverage() {
     unsigned covered = 0, hidden = 0;
@@ -82,6 +88,14 @@ static void checkMeterReuse() {
     cursor = {490, 540};
     internalAvailable = true;
     level = 55;
+    // A failed input move must not leave an active meter over the wrong icon.
+    blocked = pad;
+    hover(&anchor);
+    if (active || IsWindowVisible(meter) || IsWindowVisible(pad)) {
+        puts("FAIL: hover survived a failed input placement");
+        ExitProcess(9);
+    }
+    blocked = nullptr;
     hover(&anchor);
     assert(active && IsWindowVisible(meter));
     RedrawWindow(meter, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
@@ -95,6 +109,21 @@ static void checkMeterReuse() {
     assert(active && GetUpdateRect(meter, nullptr, FALSE));
     UpdateWindow(meter);
     assert(paintedLevel == 60);
+    // A confirmed preview and a capped step can both repeat the painted value.
+    update(60);
+    if (GetUpdateRect(meter, nullptr, FALSE) || meterPending) {
+        puts("FAIL: unchanged brightness scheduled another paint");
+        ExitProcess(8);
+    }
+    // Switching back to the visible value before a delayed repaint cancels it.
+    lastLabel = GetTickCount64();
+    update(65);
+    assert(meterPending || GetUpdateRect(meter, nullptr, FALSE));
+    update(60);
+    assert(!meterPending);
+    paintedLevel = unpainted;
+    update(60);
+    assert(meterPending || GetUpdateRect(meter, nullptr, FALSE));
     leave();
     internalAvailable = false;
     puts("PASS: skip unchanged label on wheel dismissal and redraw a stale meter");

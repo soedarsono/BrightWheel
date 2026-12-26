@@ -81,9 +81,9 @@ class MonitorWorker {
     }
     bool busy() {
         AcquireSRWLockShared(&lock);
-        bool active = running;
+        const bool wasRunning = running;
         ReleaseSRWLockShared(&lock);
-        return active;
+        return wasRunning;
     }
 
   private:

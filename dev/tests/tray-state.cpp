@@ -361,10 +361,18 @@ int main() {
         return 17;
     if (panel() != 70 || !lcdCache)
         return 18;
-    int old = opens;
-    topologyChanged();
-    if (opens != old + 1 || !lcdCache)
+    // Resume can race a previous recovery timer. One good LCD read must
+    // refresh the displayed value and cancel the obsolete scan.
+    const int old = opens, priorReads = reads;
+    retryScheduled = true;
+    physical = 65;
+    handleTimer(topologyTimer);
+    if (opens != old + 1 || !lcdCache || level != 65)
         return 19;
+    if (reads != priorReads + 1 || retryScheduled) {
+        printf("FAIL: topology took %d reads, recovery pending %d\n", reads - priorReads, retryScheduled);
+        return 65;
+    }
     releaseDisplays();
     if (lcdCache)
         return 20;

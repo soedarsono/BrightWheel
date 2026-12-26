@@ -55,11 +55,11 @@ class Registry {
             changed = nullptr;
             watching = false;
         }
-        LONG read(const wchar_t* path, const wchar_t* name, void* data, DWORD* size) {
-            if (!get) return Registry().read(path, name, RRF_RT_REG_SZ, data, size);
+        LONG read(const wchar_t* path, const wchar_t* valueName, void* data, DWORD* size) {
+            if (!get) return Registry().read(path, valueName, RRF_RT_REG_SZ, data, size);
             if (key) {
                 DWORD bytes = *size;
-                LONG err = get(key, nullptr, name, RRF_RT_REG_SZ, nullptr, data, &bytes);
+                LONG err = get(key, nullptr, valueName, RRF_RT_REG_SZ, nullptr, data, &bytes);
                 if (err == ERROR_SUCCESS || err == ERROR_FILE_NOT_FOUND) {
                     *size = bytes;
                     return err;
@@ -67,7 +67,7 @@ class Registry {
                 // Recover if Windows or another tool replaced the key.
                 reset();
             }
-            return get(HKEY_CURRENT_USER, path, name, RRF_RT_REG_SZ, nullptr, data, size);
+            return get(HKEY_CURRENT_USER, path, valueName, RRF_RT_REG_SZ, nullptr, data, size);
         }
     };
     void openReader(Reader& reader, const wchar_t* path) const {

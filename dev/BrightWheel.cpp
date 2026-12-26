@@ -35,8 +35,8 @@ bool active = false, menuUp = false, added = false, testing = false;
 bool firstHoverCheck = false;
 ULONGLONG readTime = 0;
 RECT box;
-template <class Function> Function systemProc(HMODULE module, const char* name) {
-    return reinterpret_cast<Function>(reinterpret_cast<void*>(GetProcAddress(module, name)));
+template <class Function> Function systemProc(HMODULE module, const char* exportName) {
+    return reinterpret_cast<Function>(reinterpret_cast<void*>(GetProcAddress(module, exportName)));
 }
 #include "tray-shell.h"
 #include "registry.h"
@@ -107,8 +107,13 @@ void update(int b) {
     if (level >= 0)
         readTime = GetTickCount64();
     const bool changeIcon = added && level >= 0 && tier(level) != lastTier;
-    if (active)
-        redrawLabel(changeIcon || level <= 0 || level == 100, readTime);
+    if (active) {
+        // A queued preview may already show the confirmed value.
+        if (paintedLevel == level)
+            cancelLabelTimer();
+        else
+            redrawLabel(changeIcon || level <= 0 || level == 100, readTime);
+    }
     if (!changeIcon) return;
     // Explorer can block a tier change. Paint the number before calling it.
     if (active)
@@ -171,9 +176,9 @@ struct Scroll {
     }
 } scroll;
 
-// Apply the post-startup limit once. Idle still releases pages after 4.5 s
-// of quiet. The next hover does not need to renegotiate the working set.
-constexpr SIZE_T activeKiB = 1000;
+// Give the loader room to finish, then lower the limit once. Returning
+// from idle should never require renegotiating the working set.
+constexpr SIZE_T startupKiB = 4200, activeKiB = 1000;
 constexpr UINT idleTimer = 6;
 constexpr UINT quietMs = 4500;
 bool settled, trimRequested;
@@ -286,9 +291,9 @@ void preparePopup(HWND h) {
     if (!SetLayeredWindowAttributes(h, 0, 255, LWA_ALPHA))
         SetWindowLongPtrW(h, GWL_EXSTYLE, style);
 }
-void showInput(const RECT& r) {
-    SetWindowPos(pad, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top,
-                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
+bool showInput(const RECT& r) {
+    return SetWindowPos(pad, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW) != FALSE;
 }
 void hover(const RECT* prior = nullptr) {
     if (active || menuUp) return;
@@ -304,7 +309,10 @@ void hover(const RECT* prior = nullptr) {
     KillTimer(owner, idleTimer);
     active = true;
     scroll = {};
-    if (!prior || !IsWindowVisible(pad)) showInput(box);
+    if ((!prior || !IsWindowVisible(pad)) && !showInput(box)) {
+        leave();
+        return;
+    }
     // Wheel dismissal reads the LCD in scrollBrightness. At zero the swipe
     // tail can be suppressed, so check for hardware-key changes here too.
     if (!prior || level <= 0 || !usingInternalPanel()) update(readPanel());
@@ -535,9 +543,8 @@ BW_IDLE void handleTimer(UINT_PTR timer) {
         if (!menuUp) {
             KillTimer(owner, topologyTimer);
             leave();
-            topologyChanged();
+            update(topologyChanged());
             schedule();
-            update(readPanel());
         }
         break;
     case displayRetryTimer:
@@ -582,18 +589,18 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         const bool trayRestart = taskbar && msg == taskbar;
-        if (msg == WM_DISPLAYCHANGE || (msg == WM_ENDSESSION && wp) ||
-            (msg == WM_POWERBROADCAST && (wp == PBT_APMSUSPEND || wp == PBT_APMRESUMEAUTOMATIC)))
-            panelBatch.cancel();
+        const bool powerChange = msg == WM_POWERBROADCAST &&
+            (wp == PBT_APMSUSPEND || wp == PBT_APMRESUMEAUTOMATIC);
+        const bool ending = msg == WM_ENDSESSION && wp;
+        const bool resetInput = powerChange || msg == WM_DISPLAYCHANGE || ending;
+        if (resetInput) panelBatch.cancel();
         if (msg == WM_CLOSE) panelBatch.flush();
         if ((settled || trimRequested) &&
             (msg == WM_CLOSE || msg == WM_ENDSESSION || msg == WM_TIMECHANGE || msg == WM_DISPLAYCHANGE ||
              msg == WM_POWERBROADCAST || msg == WM_FONTCHANGE || msg == MonitorWorker::completion ||
              trayRestart))
             resumeWork();
-        if (msg == WM_CANCELMODE || msg == WM_DISPLAYCHANGE || trayRestart ||
-            (msg == WM_POWERBROADCAST && wp == PBT_APMSUSPEND) || msg == WM_CLOSE ||
-            (msg == WM_ENDSESSION && wp)) {
+        if (resetInput || trayRestart || msg == WM_CANCELMODE || msg == WM_CLOSE) {
             session.wheel = 0;
             if (liteActive) liteActive->done = true;
             if (session.native && msg != WM_CANCELMODE) EndMenu();
@@ -621,8 +628,11 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (msg == WM_POWERBROADCAST) {
-            if (wp == PBT_APMSUSPEND || wp == PBT_APMRESUMEAUTOMATIC)
+            if (powerChange) {
+                // The old tray rectangle may belong to another display after wake.
+                if (active) leave();
                 releaseLcd();
+            }
             if (wp == PBT_APMRESUMEAUTOMATIC) SetTimer(owner, topologyTimer, 500, nullptr);
             return TRUE;
         }
@@ -639,11 +649,9 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             releaseLcd();
             SetTimer(owner, topologyTimer, 900, nullptr);
         }
-        if (msg == WM_CLOSE || msg == WM_ENDSESSION) {
-            if (msg == WM_CLOSE || wp) {
-                endColor();
-                PostQuitMessage(0);
-            }
+        if (msg == WM_CLOSE || ending) {
+            endColor();
+            PostQuitMessage(0);
             return 0;
         }
     }
@@ -732,6 +740,9 @@ int runApp(HINSTANCE instance, const wchar_t* cmd) {
         n = sizeof flag;
         flux = shared.read(prefs, L"Flux", RRF_RT_REG_DWORD, &flag, &n) == ERROR_SUCCESS && flag == 1;
         addTray();
+        // Initial registration loads extra shell dependencies. Release them
+        // after version negotiation. The first area query warms the small path.
+        shell.close();
         schedule();
         shared.openReader(startupSetting, run);
         if (startupSetting.changed) starts();
@@ -801,7 +812,7 @@ extern "C" void entry() {
     const wchar_t* command = GetCommandLineW();
     if (sameText(command, display::command))
         ExitProcess(display::launch());
-    residentBudget(2600);
+    residentBudget(startupKiB);
     int argc = 0;
     LPWSTR* args = nullptr;
     if (mayHaveArguments(command)) {

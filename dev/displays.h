@@ -311,16 +311,6 @@ void retryDisplays() {
     retryScheduled = false;
     discoverDisplays();
 }
-void topologyChanged() {
-    releaseLcd();
-    retries = 0;
-    if (!discoveryPending && !previousKey[0] && !externalCount && panel() >= 0) {
-        internalAvailable = true;
-        displaysKnown = false; // Probe new external hardware only if the picker opens.
-    } else
-        discoverDisplays();
-}
-
 int cachedLevel() {
     if (selectedExternal < 0) return usingInternalPanel() ? panel() : -1;
     const auto& d = externalDisplays[selectedExternal];
@@ -352,6 +342,21 @@ int readPanel() {
     }
     return retryScheduled ? -1 : cachedLevel();
 }
+int topologyChanged() {
+    releaseLcd();
+    clearRecovery();
+    if (!discoveryPending && !previousKey[0] && !externalCount) {
+        int brightness = panel();
+        if (brightness >= 0) {
+            internalAvailable = true;
+            displaysKnown = false; // Defer external discovery until the picker opens.
+            return brightness;
+        }
+    }
+    discoverDisplays();
+    return readPanel();
+}
+
 DWORD targetUnits(const ExternalDisplay& d, int percent) {
     DWORD raw = brightnessUnits(d.minimum, d.maximum, percent);
     // A one-percent step must still move panels with coarse hardware levels.

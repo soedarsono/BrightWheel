@@ -107,6 +107,22 @@ int main() {
     scrollBrightness(120);
     panelBatch.flush();
     assert(value == 75 && writes == 0);
+    // An endpoint reached by a queued swipe must respect a newer hardware key.
+    for (int direction = -1; direction <= 1; direction += 2) {
+        reset(direction < 0 ? 2 : 98);
+        scrollBrightness(direction * 120);
+        assert(panelBatch.pending);
+        value = 50;
+        scrollBrightness(direction * 120);
+        if (value != 50 || writes || level != 50 || panelBatch.pending) {
+            puts("FAIL: a queued endpoint overwrote a hardware key");
+            return 7;
+        }
+        reset(direction < 0 ? 2 : 98);
+        scrollBrightness(direction * 120);
+        scrollBrightness(direction * 120);
+        assert(value == (direction < 0 ? 0 : 100) && writes == 1 && !panelBatch.pending);
+    }
     reset(1);
     scrollBrightness(-120);
     assert(value == 0 && !panelBatch.pending && writes == 1);
@@ -118,6 +134,24 @@ int main() {
     proc(owner, WM_POWERBROADCAST, PBT_APMSUSPEND, 0);
     panelBatch.flush();
     assert(!panelBatch.pending && !writes && value == 75);
+    // A wheel delivered after suspend must not use the old input target.
+    proc(pad, WM_MOUSEWHEEL, MAKEWPARAM(0, 120), 0);
+    if (active || writes || panelBatch.pending || lcdCache) {
+        puts("FAIL: suspended hover still accepts wheel input");
+        return 8;
+    }
+    // A machine can resume after the menu missed suspend. The menu loop
+    // must not replay a wheel event against the previous monitor layout.
+    LitePopup view = {};
+    liteActive = &view;
+    session.wheel = 120;
+    proc(owner, WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC, 0);
+    liteActive = nullptr;
+    KillTimer(owner, topologyTimer);
+    if (!view.done || session.wheel) {
+        puts("FAIL: a resumed menu kept input for an obsolete monitor");
+        return 9;
+    }
     reset(75);
     scrollBrightness(-120);
     failed = true;

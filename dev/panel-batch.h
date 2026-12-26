@@ -67,19 +67,17 @@ struct PanelBatch {
             InvalidateRect(meter, nullptr, FALSE);
     }
     bool defer(int target, int observed) {
-        // Endpoints commit synchronously so a downward swipe at zero still
-        // opens Sleep. A new hardware reading also takes precedence.
-        if (target <= 0 || target >= 100 || (observed >= 0 && observed != level)) {
-            cancel();
-            return false;
-        }
+        // Endpoints must finish before the next gesture at zero. If a batch
+        // exists, flush it through the same hardware-key check as a timer tick.
+        const bool endpoint = target == 0 || target == 100;
         if (pending) {
             goal = target;
             const auto time = elapsed();
             deadline = time + quiet < limit ? time + quiet : limit;
-            if (time >= limit) flush();
+            if (endpoint || time >= limit) flush();
             return true;
         }
+        if (endpoint || (observed >= 0 && observed != level)) return false;
         if (!panelLevels.continuous() || !initialize()) return false;
         LARGE_INTEGER q;
         if (!QueryPerformanceCounter(&q) || !arm(quiet)) return false;
