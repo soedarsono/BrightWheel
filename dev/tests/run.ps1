@@ -7,7 +7,7 @@ $options = @()
 if ($StandardColor) { $options += '-DBW_STANDARD_COLOR' }
 $ErrorActionPreference='Stop'
 if ($LocalColor -and $StandardColor) { throw 'Choose only one color mode.' }
-foreach($test in 'shell-test','arena-test','monitor-worker','tray-state','pending-test','startup-key','startup-cleanup','flux-test','hover-reuse','popup','power-menu'){
+foreach($test in 'shell-test','launch-test','arena-test','monitor-worker','tray-state','pending-test','startup-key','startup-cleanup','flux-test','hover-reuse','popup','power-menu'){
     if ($StandardColor -and $test -eq 'flux-test') { continue } # Adaptive handoff only.
     $destination=Join-Path ([IO.Path]::GetTempPath()) ("BrightWheel-{0}.exe" -f [guid]::NewGuid())
     try{

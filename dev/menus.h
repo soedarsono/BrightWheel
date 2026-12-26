@@ -27,6 +27,10 @@ void power(int item) {
     }
 }
 #include "menu-paint.h"
+// Both the custom and the Windows menu defer discovery until the picker opens.
+void discoverIfNeeded() {
+    if (!displaysKnown && !discoveryPending) discoverDisplays();
+}
 void fillDisplays(HMENU displays) {
     while (GetMenuItemCount(displays) > 0) {
         if (!DeleteMenu(displays, 0, MF_BYPOSITION)) return;
@@ -195,10 +199,8 @@ int trackNativeMenu(RECT anchor, MenuPage page) {
                                 (anchor.left + anchor.right) / 2, anchor.top - 2, owner, nullptr);
     session.native = session.picker = nullptr;
     KillTimer(owner, timer);
-    if (wheel)
-        UnhookWindowsHookEx(wheel);
-    if (filter)
-        UnhookWindowsHookEx(filter);
+    if (wheel) UnhookWindowsHookEx(wheel);
+    if (filter) UnhookWindowsHookEx(filter);
     DestroyMenu(menu);
     return item;
 }
@@ -249,41 +251,37 @@ void popup(MenuPage page, bool keyboard = false) {
     }
     menuUp = true;
     leave(reuse);
-    for (;;) {
+    int item;
+    do {
         session = {};
         session.anchor = r;
         session.nextAnchorCheck = anchored ? GetTickCount64() + 1000 : 0;
         if (keyboard) session.keyboardInput();
         session.powerPage = page != MenuPage::Settings;
-        int item = liteTrack(r, page);
+        item = liteTrack(r, page);
         if (item < 0) {
-            ShowWindow(pad, SW_HIDE);
-            ShowWindow(meter, SW_HIDE);
+            hideHover();
             item = trackNativeMenu(r, page);
         }
-        if (item == MenuId::more) {
-            page = MenuPage::More;
-            continue;
-        }
-        executeMenuCommand(item);
-        break;
-    }
+        if (item == MenuId::more) page = MenuPage::More;
+    } while (item == MenuId::more);
+    executeMenuCommand(item);
     PostMessageW(owner, WM_NULL, 0, 0);
     menuUp = false;
     const int delta = session.wheel;
     session = {};
     if (delta) {
         hover(reuse ? &r : nullptr);
-        if (active) {
+        if (!active) hideHover();
+        else {
             if (delta < 0 && level == 0) {
                 scroll.dismissed = true;
                 scroll.last = GetTickCount64();
             }
             SendMessageW(pad, WM_MOUSEWHEEL, MAKEWPARAM(0, delta), 0);
-        } else {
-            ShowWindow(pad, SW_HIDE);
-            ShowWindow(meter, SW_HIDE);
         }
     }
-    if (!active) idleLater();
+    // Let Windows drain focus and menu messages before trimming. Reuse the
+    // idle timer so fresh input can cancel a Display settings cleanup too.
+    if (!active) idleLater(item == MenuId::displaySettings ? USER_TIMER_MINIMUM : quietMs);
 }

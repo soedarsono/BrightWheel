@@ -1,6 +1,6 @@
 # BrightWheel in Rust
 
-A source-only companion to the [C++ release](../BrightWheel.cpp) for Windows 11 x64. The mirror shares the tray icons, gesture thresholds, five-second menu timeout and Flux schedule. It uses native menus while the C++ app normally draws its own popup. The Rust version uses the standard library and the `windows-sys` bindings. The [installer](../../README.md#launch-install-or-uninstall) ships C++.
+A source-only companion to the [C++ release](../BrightWheel.cpp) for Windows 11 x64. The mirror shares the tray icons, gesture thresholds, five-second menu timeout and Flux schedule. It uses native menus while the C++ app normally draws its own popup. Rust uses `windows-sys` for Win32 and the typed `windows` bindings for Windows Runtime activation. The [installer](../../README.md#launch-install-or-uninstall) ships C++.
 
 ## Follow one scroll
 
@@ -15,6 +15,7 @@ Start at `hover` in [tray.rs](src/tray.rs). It places a transparent input window
 | [src/tray.rs](src/tray.rs) | Icon tiers, hover label, menu order and the display picker. |
 | [src/display.rs](src/display.rs) | An `OwnedHandle` keeps the LCD open between reads and writes. Power and display changes, failed requests and shutdown release it. External monitors have separate handles. |
 | [src/display_worker.rs](src/display_worker.rs) | One on-demand thread discovers and reads external monitors, then coalesces brightness writes during scrolling. |
+| [src/launcher.rs](src/launcher.rs) | Opens the fixed Display settings URI in a budgeted child process. Only definite failures allow a retry. [Compare C++](../display-launch.h). |
 | [src/flux.rs](src/flux.rs) | Local schedule and tint ownership. [Tests](src/flux/tests.rs) simulate failed writes and competing filters. |
 | [src/flux/desktop_color.rs](src/flux/desktop_color.rs) | Adaptive Flux tries the undocumented User32 API only on x64 version 10.0.26100.10248. Other versions and failed checks use Windows Magnification. |
 | [build.rs](build.rs) | Compiles the shared [Windows resources](../BrightWheel.rc), including the segment-heap manifest and four icons. |
@@ -41,7 +42,7 @@ The simulated display test covers delayed reads and writes, a failed write follo
 
 The [combined Windows checks](../README.md#automated-checks) run both implementations. To work only on Rust, follow the steps below.
 
-On Windows 11 x64, install rustup and the [MinGW-w64 tools used by the C++ build](../README.md#build-and-test). Keep this folder inside `dev` so Cargo can find the shared resources. From `dev/rust-mirror`, run in PowerShell:
+On Windows 11 x64, use Rust 1.100 or newer for `ChildExt::main_thread_handle`. Install rustup and the [MinGW-w64 tools used by the C++ build](../README.md#build-and-test). Keep this folder inside `dev` so Cargo can find the shared resources. From `dev/rust-mirror`, run in PowerShell:
 
 ```powershell
 $env:Path = "C:\msys64\mingw64\bin;$env:Path"

@@ -58,14 +58,15 @@ pub(super) unsafe fn add_tray() {
 }
 pub(super) unsafe fn update(b: Option<i32>) {
     let new = b.filter(|n| (0..=100).contains(n)).unwrap_or(-1);
-    edit(|u| {
-        u.level = new;
+    let changed = edit(|u| {
         if new >= 0 {
             u.last_read = GetTickCount64()
         }
+        std::mem::replace(&mut u.level, new) != new
     });
     let u = ui();
-    if u.active && !u.meter.is_null() {
+    // A repeated read can still need a tray retry even if the label is current.
+    if changed && u.active && !u.meter.is_null() {
         InvalidateRect(u.meter, null(), 0);
     }
     let t = tier(new) as i32;
@@ -91,7 +92,9 @@ pub(super) unsafe fn leave() {
     KillTimer(u.owner, timer::HOVER);
     ShowWindow(u.pad, SW_HIDE);
     ShowWindow(u.meter, SW_HIDE);
-    idle()
+    if !u.menu {
+        idle_after(QUIET_MS);
+    }
 }
 pub(super) unsafe fn hover() {
     let u = ui();
@@ -120,8 +123,11 @@ pub(super) unsafe fn hover() {
     );
     read_level();
     let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-    GetMonitorInfoW(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST), &mut mi);
-    let scale = |x: i32| (x * GetDpiForWindow(u.pad) as i32 + 48) / 96;
+    if GetMonitorInfoW(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST), &mut mi) == 0 {
+        return leave();
+    }
+    let dpi = GetDpiForWindow(u.pad) as i32;
+    let scale = |x: i32| (x * dpi + 48) / 96;
     let width = scale(if ui().level >= 0 { 128 } else { 180 });
     let height = scale(31);
     let x =
@@ -131,10 +137,15 @@ pub(super) unsafe fn hover() {
         y = r.bottom + 10
     }
     let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, height / 4, height / 4);
-    if SetWindowRgn(u.meter, region, 0) == 0 {
+    if !region.is_null() && SetWindowRgn(u.meter, region, 0) == 0 {
         DeleteObject(region);
     }
-    SetWindowPos(u.meter, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    if SetWindowPos(u.meter, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW)
+        == 0
+    {
+        return leave();
+    }
+    InvalidateRect(u.meter, null(), 0);
     let mut track = TRACKMOUSEEVENT {
         cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
         dwFlags: TME_LEAVE,
@@ -289,6 +300,9 @@ pub(super) mod command {
 }
 pub(super) unsafe fn build_menu(page: MenuPage) -> HMENU {
     let m = CreatePopupMenu();
+    if m.is_null() {
+        return m;
+    }
     let add = |id: usize, label: *const u16, flag: u32| {
         AppendMenuW(m, flag, id, label);
     };
@@ -298,8 +312,14 @@ pub(super) unsafe fn build_menu(page: MenuPage) -> HMENU {
         add(command::EXIT, w!("Turn OFF BrightWheel"), 0);
         add(command::SETTINGS, w!("Display settings"), 0);
         let sub = CreatePopupMenu();
+        if sub.is_null() || AppendMenuW(m, MF_POPUP, sub as usize, w!("Brightness display")) == 0 {
+            if !sub.is_null() {
+                DestroyMenu(sub);
+            }
+            DestroyMenu(m);
+            return null_mut();
+        }
         populate_picker(sub);
-        add(sub as usize, w!("Brightness display"), MF_POPUP);
         add(0, w!(""), MF_SEPARATOR);
         add(0, w!("Screen brightness"), MF_GRAYED);
         for (n, label) in [
@@ -312,22 +332,16 @@ pub(super) unsafe fn build_menu(page: MenuPage) -> HMENU {
         }
         add(0, w!(""), MF_SEPARATOR);
         add(command::STARTUP, w!("Start with Windows"), checked(startup()));
-        let k = flux::strength(flux::time().0);
-        add(
-            command::FLUX,
-            if !u.flux {
-                w!("Flux mode")
-            } else if u.paused {
-                w!("Flux mode (paused)")
-            } else if k > 0 {
-                w!("Flux mode (warm)")
-            } else if k < 0 {
-                w!("Flux mode (cool)")
-            } else {
-                w!("Flux mode (daylight)")
+        let label = match (u.flux, u.paused) {
+            (false, _) => w!("Flux mode"),
+            (_, true) => w!("Flux mode (paused)"),
+            _ => match flux::strength(flux::time().0) {
+                1.. => w!("Flux mode (warm)"),
+                ..=-1 => w!("Flux mode (cool)"),
+                0 => w!("Flux mode (daylight)"),
             },
-            checked(u.flux),
-        );
+        };
+        add(command::FLUX, label, checked(u.flux));
     } else {
         if page == MenuPage::Sleep {
             add(command::MORE, w!("More…"), 0)
@@ -474,6 +488,7 @@ pub(super) unsafe fn popup(mut page: MenuPage, keyboard: bool) {
     let owner = ui().owner;
     SetForegroundWindow(owner);
     let mut delta = 0;
+    let mut delay = QUIET_MS;
     loop {
         let m = build_menu(page);
         if m.is_null() {
@@ -509,12 +524,10 @@ pub(super) unsafe fn popup(mut page: MenuPage, keyboard: bool) {
         let finished = MENU.take();
         delta = finished.wheel;
         KillTimer(owner, timer::MENU);
-        if !wheel.is_null() {
-            UnhookWindowsHookEx(wheel);
-        }
-
-        if !filter.is_null() {
-            UnhookWindowsHookEx(filter);
+        for hook in [wheel, filter] {
+            if !hook.is_null() {
+                UnhookWindowsHookEx(hook);
+            }
         }
         DestroyMenu(m);
         if finished.keyboard_at.is_some() && item == 0 && ui().added {
@@ -533,7 +546,10 @@ pub(super) unsafe fn popup(mut page: MenuPage, keyboard: bool) {
                 }
             }
             command::STARTUP => toggle_start(),
-            command::SETTINGS => settings(),
+            command::SETTINGS => {
+                launcher::open();
+                delay = USER_TIMER_MINIMUM;
+            }
             command::EXIT => {
                 PostMessageW(owner, WM_CLOSE, 0, 0);
             }
@@ -567,7 +583,7 @@ pub(super) unsafe fn popup(mut page: MenuPage, keyboard: bool) {
     }
     PostMessageW(owner, WM_NULL, 0, 0);
     edit(|u| u.menu = false);
-    idle();
+    idle_after(delay);
 
     if delta != 0 {
         hover();

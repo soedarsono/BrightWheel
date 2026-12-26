@@ -36,6 +36,7 @@ use windows_sys::{
 mod display;
 mod display_worker;
 mod flux;
+mod launcher;
 mod registry;
 use registry::*;
 mod tray;
@@ -51,6 +52,8 @@ mod timer {
     pub const MENU: usize = 7;
     pub const PANEL_SYNC: usize = 8;
     pub const DISPLAY_RETRY: usize = 9;
+    pub const FIRST_CLEANUP: usize = 13;
+    pub const LAST_CLEANUP: usize = 14;
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -165,6 +168,7 @@ struct Ui {
     last_read: u64,
     relaxed_hover: bool,
     panel_dirty: bool,
+    settled: bool,
     checking_minimum: bool,
     recovery_delay: u32,
     recovery_queued: bool,
@@ -309,16 +313,38 @@ unsafe fn release_unused_heap_pages() {
         size_of_val(&info),
     );
 }
-unsafe fn idle() {
+const QUIET_MS: u32 = 4500;
+unsafe fn idle_after(ms: u32) {
     if !ui().test {
-        SetTimer(ui().owner, timer::IDLE, 30000, None);
+        edit(|u| u.settled = false);
+        SetTimer(ui().owner, timer::IDLE, ms, None);
     }
+}
+unsafe fn clean_idle(id: usize) {
+    let u = ui();
+    KillTimer(u.owner, id);
+    if u.active || u.menu {
+        return;
+    }
+    if DISPLAYS.with_borrow(display::Displays::busy) {
+        if id == timer::IDLE {
+            idle_after(QUIET_MS);
+        }
+        return;
+    }
+    if id != timer::IDLE && (!u.settled || !launcher::over_budget()) {
+        return;
+    }
+    edit(|u| u.settled = true);
+    SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
 }
 unsafe fn notice(message: *const u16) {
     MessageBoxW(ui().owner, message, NAME, MB_OK);
 }
 unsafe fn launch(target: *const u16, args: *const u16, show: i32) {
-    ShellExecuteW(null_mut(), w!("open"), target, args, null(), show);
+    if ShellExecuteW(null_mut(), w!("open"), target, args, null(), show) as isize <= 32 {
+        notice(w!("Windows could not open the requested item."));
+    }
 }
 unsafe fn power(action: usize) {
     if ui().test {
@@ -356,10 +382,6 @@ unsafe fn power(action: usize) {
         let args = if restart { w!("/r /t 0") } else { w!("/s /t 0") };
         launch(path.as_ptr(), args, SW_HIDE);
     }
-}
-unsafe fn settings() {
-    leave();
-    launch(w!("ms-settings:display"), null(), SW_SHOWNORMAL);
 }
 unsafe fn wheel(d: i32) {
     if !ui().test && !inside() {
@@ -487,7 +509,6 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize
                     leave();
                     detect();
                     flux::schedule();
-                    idle()
                 }
                 timer::DISPLAY_RETRY if u.recovery_queued && !u.menu => {
                     KillTimer(h, timer::DISPLAY_RETRY);
@@ -504,13 +525,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize
                     }
                 }
                 timer::FLUX => flux::schedule(),
-                timer::IDLE => {
-                    KillTimer(h, timer::IDLE);
-                    if !u.active && !u.menu {
-                        release_unused_heap_pages();
-                        SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
-                    }
-                }
+                timer::IDLE | timer::FIRST_CLEANUP | timer::LAST_CLEANUP => clean_idle(wp),
                 _ => {}
             },
             WM_POWERBROADCAST => {
@@ -582,6 +597,9 @@ unsafe fn window(extra: u32, title: *const u16) -> HWND {
 }
 unsafe fn run() -> i32 {
     let cmd = std::env::args_os().nth(1).and_then(|a| a.into_string().ok());
+    if cmd.as_deref() == Some(launcher::ARG) && std::env::args_os().len() == 2 {
+        return launcher::run();
+    }
     if cmd.as_deref() == Some("--displays") {
         DISPLAYS.with_borrow_mut(|d| {
             d.init(true);
@@ -657,7 +675,7 @@ unsafe fn run() -> i32 {
         edit(|u| u.flux = read_pref(w!("Flux"), 0) == 1);
         add_tray();
         flux::schedule();
-        SetTimer(owner, timer::IDLE, 8000, None);
+        idle_after(1500);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);

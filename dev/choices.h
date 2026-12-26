@@ -16,6 +16,14 @@ enum : int {
 }
 constexpr int rowCount = 12;
 Arena<Choice, rowCount> rowArena;
+const wchar_t* fluxLabel() {
+    if (!flux) return L"Flux mode";
+    if (paused) return L"Flux mode (paused)";
+    const int k = strength(minuteNow());
+    if (k > 0) return L"Flux mode (warm)";
+    if (k < 0) return L"Flux mode (cool)";
+    return L"Flux mode (daylight)";
+}
 bool prepareChoices(MenuPage page = MenuPage::Settings) {
     rowArena.reset();
     bool complete = true;
@@ -51,13 +59,7 @@ bool prepareChoices(MenuPage page = MenuPage::Settings) {
         add(item.label, item.id, step == item.id ? MF_CHECKED : 0);
     add(nullptr, 0, MF_SEPARATOR);
     add(L"Start with Windows", MenuId::startup, starts() ? MF_CHECKED : 0);
-    int k = strength(minuteNow());
-    add(!flux    ? L"Flux mode"
-        : paused ? L"Flux mode (paused)"
-        : k > 0  ? L"Flux mode (warm)"
-        : k < 0  ? L"Flux mode (cool)"
-                 : L"Flux mode (daylight)",
-        MenuId::flux, flux ? MF_CHECKED : 0);
+    add(fluxLabel(), MenuId::flux, flux ? MF_CHECKED : 0);
     return complete;
 }
 int displayChoiceCount() {

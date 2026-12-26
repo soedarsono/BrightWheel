@@ -7,7 +7,7 @@ void drawMenu(HDC dc, RECT r, int dpi, Choice choice, bool focus, bool back) {
                                   : focus  ? COLOR_HIGHLIGHTTEXT
                                            : COLOR_MENUTEXT);
     const auto bg = GetSysColor(focus && !disabled ? COLOR_HIGHLIGHT : COLOR_MENU);
-    wchar_t text[256] = {};
+    wchar_t text[256]; // drawLabel receives the exact length, including for escaped names.
     auto source = choice.label;
     int len = 0;
     for (int i = 0; source[i] && len < 255; ++i) {
@@ -22,14 +22,20 @@ void drawMenu(HDC dc, RECT r, int dpi, Choice choice, bool focus, bool back) {
 
     drawLabel(dc, r.left + MulDiv(back ? 14 : 29, dpi, 96), cy - menuFont.line(dc) / 2, ETO_OPAQUE | ETO_CLIPPED, &r,
               text, len, nullptr);
-    if (choice.state & MF_CHECKED) {
-        int x = r.left + MulDiv(14, dpi, 96), u = MulDiv(2, dpi, 96);
-        auto pen = CreatePen(PS_SOLID, MulDiv(1, dpi, 96), fore);
-        auto prev = SelectObject(dc, pen);
-        POINT points[] = {{x - 3 * u, cy}, {x - u, cy + 2 * u}, {x + 3 * u, cy - 2 * u}};
-        Polyline(dc, points, 3);
-        SelectObject(dc, prev);
-        DeleteObject(pen);
+    if (choice.id != MenuId::displayPicker && !(choice.state & MF_CHECKED)) return;
+    auto pen = CreatePen(PS_SOLID, MulDiv(1, dpi, 96), fore);
+    if (!pen) return;
+    if (auto previous = SelectObject(dc, pen)) {
+        if (choice.id == MenuId::displayPicker) {
+            const int u = MulDiv(3, dpi, 96), x = r.right + u - MulDiv(15, dpi, 96);
+            POINT arrow[] = {{x - u, cy - u}, {x, cy}, {x - u, cy + u}};
+            Polyline(dc, arrow, 3);
+        } else {
+            const int x = r.left + MulDiv(14, dpi, 96), u = MulDiv(2, dpi, 96);
+            POINT tick[] = {{x - 3 * u, cy}, {x - u, cy + 2 * u}, {x + 3 * u, cy - 2 * u}};
+            Polyline(dc, tick, 3);
+        }
+        SelectObject(dc, previous);
     }
-
+    DeleteObject(pen);
 }

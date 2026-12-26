@@ -41,6 +41,16 @@ An earlier instrumented replay attributed roughly 25.6 million cycles to positio
 
 The [popup tests](tests/popup.cpp) cover placement, focus, fallback and resource lifetime. The [power menu tests](tests/power-menu.cpp) exercise both input paths, the gap between icon and menu, and the five-second grace period. Keyboard navigation pauses dismissal until the pointer moves. The same ownership rules apply to Settings, Sleep and More.
 
+## Opening Display settings
+
+The menu can cover the brightness label. On a wheel dismissal, [the meter](BrightWheel.cpp) reuses that surface only when its position, size and last successful draw still match. A different preview or failed paint forces a refresh. [The regression test](tests/hover-reuse.cpp) checks both paths.
+
+Activating **Display settings** used to keep shell resources in the tray for the rest of the session. A short-lived [helper](display-launch.h) now opens the fixed Windows page. The parent requests a 2 MiB working-set limit before resuming the child. If Windows refuses the limit, launch proceeds. A definite failure allows a shell retry. An uncertain result ends the attempt to avoid opening the page twice.
+
+An immediate trim can happen before Windows finishes restoring focus. Reusing the idle timer gives queued messages a chance to finish. A new hover cancels the timer. Two one-shot checks at 31 and 61 seconds can recover pages after worker retirement. They require an idle tray, no monitor work and more than 96 KiB of private residency.
+
+One Windows 11 replay of this build sampled **540 KiB** of private RAM during startup, **240 KiB** during warm-mode interactions and **700 KiB** at the largest simultaneous tray and helper sample. The tray settled at **36 KiB** after launch. Combined private commit briefly reached **4,568 KiB**. The replay used real menu drawing and Windows activation with simulated pointer, LCD and color writes. It excluded the Windows Settings app. Samples can miss brief spikes.
+
 ## Why memory comes back after a trim
 
 A working-set trim asks Windows to evict resident pages. It cannot lower a peak private-commit counter already recorded by the OS. The [memory guide](MEMORY.md) explains which counter answers each question.

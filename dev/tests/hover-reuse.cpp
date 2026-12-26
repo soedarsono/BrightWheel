@@ -75,6 +75,30 @@ static void check(MenuPage page, bool fits, bool scroll) {
     leave();
     assert(!IsWindowVisible(meter) && !IsWindowVisible(pad));
 }
+// Simulate the interval between the menu covering the meter and a wheel
+// event uncovering it. Keep the panel on the in-memory, positive-level path.
+static void checkMeterReuse() {
+    const RECT anchor{475, 520, 515, 560};
+    cursor = {490, 540};
+    internalAvailable = true;
+    level = 55;
+    hover(&anchor);
+    assert(active && IsWindowVisible(meter));
+    RedrawWindow(meter, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+    assert(paintedLevel == 55);
+    leave(true);
+    hover(&anchor);
+    assert(active && !GetUpdateRect(meter, nullptr, FALSE));
+    leave(true);
+    update(60);
+    hover(&anchor);
+    assert(active && GetUpdateRect(meter, nullptr, FALSE));
+    UpdateWindow(meter);
+    assert(paintedLevel == 60);
+    leave();
+    internalAvailable = false;
+    puts("PASS: skip unchanged label on wheel dismissal and redraw a stale meter");
+}
 int main() {
     testCoverage();
     HDESK desktop = CreateDesktopW(L"BrightWheelCoverQA", nullptr, nullptr, 0, GENERIC_ALL, nullptr);
@@ -95,6 +119,7 @@ int main() {
     meter = make(WS_EX_NOACTIVATE);
     initLite({});
     assert(owner && meter && pad && liteWindow && powerWindow);
+    checkMeterReuse();
     for (auto page : {MenuPage::Settings, MenuPage::Sleep, MenuPage::More}) {
         check(page, true, true);
         check(page, false, true);

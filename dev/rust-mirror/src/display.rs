@@ -341,6 +341,9 @@ impl Displays {
         self.known = true;
         self.scanning = false;
     }
+    pub fn busy(&self) -> bool {
+        self.scanning || self.worker.busy()
+    }
     pub fn using_panel(&self) -> bool {
         self.internal && self.selected.is_none() && self.preferred.is_none()
     }
@@ -442,7 +445,7 @@ impl Displays {
         if let Some(i) = self.selected {
             if let Some(devices) = self.diagnostics.as_mut() {
                 self.monitors[i].reading = devices.read(i);
-            } else if !self.scanning && !self.worker.busy() {
+            } else if !self.busy() {
                 if !self.worker.submit(Request::Read(i)) {
                     return None;
                 }
@@ -475,9 +478,8 @@ impl Displays {
         self.current().is_some_and(|r| r.value > r.low && r.level() == Some(0))
     }
     pub fn confirm_minimum(&mut self) -> bool {
-        self.selected.is_some_and(|i| {
-            !self.scanning && !self.worker.busy() && self.worker.submit(Request::ConfirmMinimum(i))
-        })
+        self.selected
+            .is_some_and(|i| !self.busy() && self.worker.submit(Request::ConfirmMinimum(i)))
     }
     pub fn at_min(&self) -> bool {
         self.current().is_some_and(|r| r.value == r.low)

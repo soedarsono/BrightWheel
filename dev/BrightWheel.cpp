@@ -28,6 +28,8 @@ constexpr UINT hoverTimer = 1, trayRetryTimer = 2, topologyTimer = 3;
 HWND owner, pad, meter;
 HICON icons[4];
 int level, step, lastTier;
+constexpr int unpainted = -2; // -1 is the unavailable label.
+int paintedLevel; // A pending preview can differ from level.
 DWORD taskbar;
 bool active = false, menuUp = false, added = false, testing = false;
 bool firstHoverCheck = false;
@@ -43,6 +45,7 @@ constexpr auto prefs = L"Software\\BrightWheel";
 // Keep writable globals in one zero-filled section. Set the nonzero defaults
 // explicitly before any startup path, including hardware diagnostics.
 void initializeDefaults() {
+    paintedLevel = unpainted;
     level = lastTier = selectedExternal = -1;
     step = 5;
 }
@@ -174,9 +177,9 @@ constexpr SIZE_T activeKiB = 1000;
 constexpr UINT idleTimer = 6;
 constexpr UINT quietMs = 4500;
 bool settled, trimRequested;
-void idleLater() {
+void idleLater(UINT delayMs = quietMs) {
     if (!testing)
-        SetTimer(owner, idleTimer, quietMs, nullptr);
+        SetTimer(owner, idleTimer, delayMs, nullptr);
 }
 bool residentBudget(SIZE_T kib) {
     return SetProcessWorkingSetSizeEx(GetCurrentProcess(), 80u * 1024, kib * 1024,
@@ -242,6 +245,10 @@ void finishIdle() {
     K32EmptyWorkingSet(GetCurrentProcess());
 }
 #include "panel-batch.h"
+void hideHover() {
+    if (pad) ShowWindow(pad, SW_HIDE);
+    if (meter && IsWindowVisible(meter)) ShowWindow(meter, SW_HIDE);
+}
 void leave(bool keepPad = false) {
     panelBatch.flush();
     cancelLabelTimer();
@@ -252,10 +259,7 @@ void leave(bool keepPad = false) {
     active = false;
     KillTimer(owner, hoverTimer);
     // A pointer menu may completely cover the label. Layout checks before showing it.
-    if (!keepPad) {
-        ShowWindow(pad, SW_HIDE);
-        ShowWindow(meter, SW_HIDE);
-    }
+    if (!keepPad) hideHover();
     scroll = {};
 }
 struct Bounds {
@@ -317,9 +321,11 @@ void hover(const RECT* prior = nullptr) {
         y = box.bottom + 10;
     roundWindow(meter, w, h, h / 4);
     RECT label;
-    if (prior && IsWindowVisible(meter) && GetWindowRect(meter, &label) &&
-        label.left == x && label.top == y && label.right == x + w && label.bottom == y + h) {
-        InvalidateRect(meter, nullptr, FALSE);
+    const RECT target{x, y, x + w, y + h};
+    if (prior && IsWindowVisible(meter) && GetWindowRect(meter, &label) && EqualRect(&label, &target)) {
+        // A wheel dismissal usually keeps the old number for only one LCD batch.
+        // Do not paint it again unless the preview changed while the menu was up.
+        if (paintedLevel != panelBatch.preview()) InvalidateRect(meter, nullptr, FALSE);
     } else if (!SetWindowPos(meter, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW)) {
         leave();
         return;
@@ -347,8 +353,9 @@ void paint() {
     if (shown >= 0)
         Text(label).write(L"Brightness: ", shown, L"%");
     SetTextAlign(dc, TA_CENTER | TA_TOP);
-    drawLabel(dc, w / 2, (h - labelFont.line(dc)) / 2, ETO_OPAQUE | ETO_CLIPPED, &rc, label,
-              lstrlenW(label), nullptr);
+    const bool drawn = drawLabel(dc, w / 2, (h - labelFont.line(dc)) / 2, ETO_OPAQUE | ETO_CLIPPED,
+                                 &rc, label, lstrlenW(label), nullptr);
+    paintedLevel = drawn ? shown : unpainted;
     SelectObject(dc, prior);
     EndPaint(meter, &ps);
 }
@@ -389,10 +396,7 @@ void toggleStartup() {
     if (err)
         MessageBoxW(owner, L"Couldn't update startup settings.", name, MB_OK);
 }
-void openDisplaySettings() {
-    leave();
-    launchItem(owner, L"ms-settings:display", nullptr, SW_SHOWNORMAL);
-}
+#include "display-launch.h"
 #include "menus.h"
 
 void verifiedPowerMenu() {
@@ -501,6 +505,12 @@ BW_IDLE void handleTimer(UINT_PTR timer) {
             checkLcd();
         return;
     }
+    if (timer == display::firstCleanup || timer == display::lastCleanup) {
+        KillTimer(owner, timer);
+        if (settled && !active && !menuUp && !monitorWorker.busy() && display::aboveIdleBudget())
+            trimRequested = true;
+        return;
+    }
     if (timer == idleTimer) {
         KillTimer(owner, idleTimer);
         trimRequested = !active && !menuUp;
@@ -589,8 +599,7 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (session.native && msg != WM_CANCELMODE) EndMenu();
         }
         if (msg == WM_INITMENUPOPUP && session.picker && HMENU(wp) == session.picker) {
-            if (!displaysKnown && !discoveryPending)
-                discoverDisplays();
+            discoverIfNeeded();
             fillDisplays(HMENU(wp));
             return 0;
         }
@@ -600,13 +609,10 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (msg == trayMsg) {
             lp = LOWORD(lp);
-            if (lp == WM_MOUSEMOVE || lp == NIN_POPUPOPEN)
-                hover();
-            if (lp == WM_LBUTTONDBLCLK)
-                popup(MenuPage::Sleep);
-            if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU || lp == NIN_KEYSELECT)
-                popup(MenuPage::Settings,
-                      lp == NIN_KEYSELECT || (lp == WM_CONTEXTMENU && DWORD(wp) == 0xffffffff));
+            if (lp == WM_MOUSEMOVE || lp == NIN_POPUPOPEN) hover();
+            else if (lp == WM_LBUTTONDBLCLK) popup(MenuPage::Sleep);
+            else if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU || lp == NIN_KEYSELECT)
+                popup(MenuPage::Settings, lp == NIN_KEYSELECT || (lp == WM_CONTEXTMENU && DWORD(wp) == 0xffffffff));
             return 0;
         }
         if (trayRestart) {
@@ -617,9 +623,7 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (msg == WM_POWERBROADCAST) {
             if (wp == PBT_APMSUSPEND || wp == PBT_APMRESUMEAUTOMATIC)
                 releaseLcd();
-            if (wp == PBT_APMRESUMEAUTOMATIC) {
-                SetTimer(owner, topologyTimer, 500, nullptr);
-            }
+            if (wp == PBT_APMRESUMEAUTOMATIC) SetTimer(owner, topologyTimer, 500, nullptr);
             return TRUE;
         }
         if (msg == WM_FONTCHANGE) {
@@ -651,12 +655,8 @@ LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 void initializeBrightness() {
     const int initialLevel = panel();
     internalAvailable = initialLevel >= 0;
-    if (internalAvailable) {
-        update(initialLevel);
-    } else {
-        discoverDisplays();
-        update(readPanel());
-    }
+    if (!internalAvailable) discoverDisplays();
+    update(internalAvailable ? initialLevel : readPanel());
 }
 
 BW_IDLE void runMessageLoop() {
@@ -797,9 +797,11 @@ bool mayHaveArguments(const wchar_t* command) {
 }
 
 extern "C" void entry() {
-    // Limit the startup working set until the normal hover and menu budgets take over.
-    residentBudget(2600);
+    // The helper has a fixed internal command. Avoid loading Shell32 just to parse it.
     const wchar_t* command = GetCommandLineW();
+    if (sameText(command, display::command))
+        ExitProcess(display::launch());
+    residentBudget(2600);
     int argc = 0;
     LPWSTR* args = nullptr;
     if (mayHaveArguments(command)) {

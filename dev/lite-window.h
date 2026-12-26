@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
-// Keep the two common menu sizes ready. A single window remains sufficient on failure.
 // The label can stay in place only under opaque menu pixels. A conservative
 // diagonal inside each rounded corner keeps this check independent of GDI.
 bool coversLabel(RECT r, int x, int y, int width, int height, int radius) {
@@ -25,10 +24,12 @@ struct LitePopup {
     bool allowed(int i) const {
         return i >= 0 && i < count() && !(flags(i) & (MF_GRAYED | MF_DISABLED | MF_SEPARATOR));
     }
-    int rowAt(POINT pt) const {
+    int rowAt(POINT pt, bool press = false) {
         RECT bounds;
-        GetClientRect(h, &bounds);
-        if (!PtInRect(&bounds, pt)) return -1;
+        if (!GetClientRect(h, &bounds) || !PtInRect(&bounds, pt)) {
+            if (press) done = true;
+            return -1;
+        }
         int y = units(4) - scrollTop;
         for (int i = 0; i < count(); ++i) {
             int next = y + rowHeight(i);
@@ -45,28 +46,24 @@ struct LitePopup {
     }
     void setHot(int i) {
         if (hot == i) return;
+        RECT bounds;
+        if (!GetClientRect(h, &bounds)) return;
         const int oldHot = hot, oldScroll = scrollTop;
         hot = i;
         if (hot >= 0) {
-            int y = rowTop(hot);
-            RECT r;
-            GetClientRect(h, &r);
-            if (y < scrollTop)
-                scrollTop = y;
-            if (y + rowHeight(hot) > scrollTop + r.bottom)
-                scrollTop = y + rowHeight(hot) - r.bottom;
+            const int top = rowTop(hot), bottom = top + rowHeight(hot);
+            if (top < scrollTop) scrollTop = top;
+            if (bottom > scrollTop + bounds.bottom) scrollTop = bottom - bounds.bottom;
         }
-        if (oldScroll != scrollTop)
+        if (oldScroll != scrollTop) {
             InvalidateRect(h, nullptr, FALSE);
-        else {
-            invalidateRow(oldHot);
-            invalidateRow(hot);
+            return;
         }
+        invalidateRow(oldHot, bounds);
+        invalidateRow(hot, bounds);
     }
-    void invalidateRow(int row) {
+    void invalidateRow(int row, RECT rect) {
         if (row < 0 || row >= count()) return;
-        RECT rect;
-        if (!GetClientRect(h, &rect)) return;
         rect.top = rowTop(row) - scrollTop;
         rect.bottom = rect.top + rowHeight(row);
         InvalidateRect(h, &rect, FALSE);
@@ -78,9 +75,9 @@ struct LitePopup {
             return;
         }
         RECT work = mi.rcWork;
-        int width = units(session.powerPage ? 130 : picker ? 264 : 202), height = units(8);
-        for (int i = 0; i < count(); ++i)
-            height += rowHeight(i);
+        int width = units(session.powerPage ? 130 : picker ? 264 : 202);
+        int height = units(8);
+        for (int i = 0; i < count(); ++i) height += rowHeight(i);
         height = clamp(height, 1, work.bottom - work.top);
         width = clamp(width, 1, work.right - work.left);
         int x = clamp((icon.left + icon.right - width) / 2, work.left, work.right - width);
@@ -112,8 +109,7 @@ struct LitePopup {
             picker = command == MenuId::displayPicker;
             if (picker) {
                 pickerOrigin = i;
-                if (!displaysKnown && !discoveryPending)
-                    discoverDisplays();
+                discoverIfNeeded();
             }
             layout();
             setHot(picker ? 0 : pickerOrigin);
@@ -128,10 +124,8 @@ struct LitePopup {
         case VK_ESCAPE:
         case VK_LEFT:
         case VK_BACK:
-            if (picker)
-                activate(0);
-            else
-                done = true;
+            if (picker) activate(0);
+            else done = true;
             break;
         case VK_RETURN:
         case VK_SPACE: activate(hot); break;
@@ -149,10 +143,7 @@ struct LitePopup {
                 next = 0;
             for (int j = 0; j < n; ++j) {
                 next = (next + dir + n) % n;
-                if (allowed(next)) {
-                    setHot(next);
-                    break;
-                }
+                if (allowed(next)) return setHot(next);
             }
             break;
         }
@@ -168,9 +159,9 @@ struct LitePopup {
     void paintWindow() {
         PAINTSTRUCT ps = {};
         auto dc = BeginPaint(h, &ps);
-        RECT bounds;
+        RECT bounds = {};
         GetClientRect(h, &bounds);
-        FillRect(dc, &bounds, GetSysColorBrush(COLOR_MENU));
+        FillRect(dc, &ps.rcPaint, GetSysColorBrush(COLOR_MENU));
         auto oldFont = SelectObject(dc, menuFont.forDpi(13, dpi));
         int y = units(4) - scrollTop;
         for (int i = 0; i < count(); ++i) {
@@ -188,16 +179,6 @@ struct LitePopup {
             } else {
                 RECT rc = {units(3), y, bounds.right - units(3), bottom};
                 drawMenu(dc, rc, dpi, row, i == hot, picker && !i);
-                if (row.id == MenuId::displayPicker) {
-                    int x = bounds.right - units(15), cy = (y + bottom) / 2, u = units(3);
-                    POINT arrow[] = {{x - u, cy - u}, {x, cy}, {x - u, cy + u}};
-                    auto pen = CreatePen(PS_SOLID, units(1),
-                                         GetSysColor(hot == i ? COLOR_HIGHLIGHTTEXT : COLOR_MENUTEXT));
-                    auto old = SelectObject(dc, pen);
-                    Polyline(dc, arrow, 3);
-                    SelectObject(dc, old);
-                    DeleteObject(pen);
-                }
             }
             y = bottom;
         }
@@ -226,14 +207,9 @@ LRESULT CALLBACK liteProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (!session.keyboard)
             p->setHot(p->rowAt(pt));
         return 0;
-    case WM_LBUTTONDOWN: {
-        RECT r;
-        GetClientRect(h, &r);
-        if (!PtInRect(&r, pt))
-            p->done = true;
-        p->down = p->rowAt(pt);
+    case WM_LBUTTONDOWN:
+        p->down = p->rowAt(pt, true);
         return 0;
-    }
     case WM_LBUTTONUP:
         if (p->down >= 0 && p->down == p->rowAt(pt))
             p->activate(p->down);
@@ -279,20 +255,17 @@ void initLite(RECT anchor) {
     wc.lpszClassName = L"BrightWheelLiteMenu";
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return;
-    if (!liteWindow)
-        liteWindow =
-            CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"BrightWheel settings", WS_POPUP,
-                            anchor.left, anchor.top, 0, 0, owner, nullptr, wc.hInstance, nullptr);
-    if (liteWindow && !powerWindow)
-        powerWindow =
-            CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"BrightWheel power", WS_POPUP,
-                            anchor.left, anchor.top, 0, 0, owner, nullptr, wc.hInstance, nullptr);
+    auto make = [&](LPCWSTR title) {
+        return CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, title, WS_POPUP,
+                               anchor.left, anchor.top, 0, 0, owner, nullptr, wc.hInstance, nullptr);
+    };
+    if (!liteWindow) liteWindow = make(L"BrightWheel settings");
+    if (liteWindow && !powerWindow) powerWindow = make(L"BrightWheel power");
     preparePopup(liteWindow);
     preparePopup(powerWindow);
 }
 int liteTrack(RECT anchor, MenuPage page = MenuPage::Settings) {
-    if (!liteWindow)
-        initLite(anchor);
+    if (!liteWindow) initLite(anchor);
     if (!liteWindow || !prepareChoices(page)) {
         rowArena.reset();
         return -1;
@@ -301,8 +274,7 @@ int liteTrack(RECT anchor, MenuPage page = MenuPage::Settings) {
     view.h = powerWindow && page != MenuPage::Settings ? powerWindow : liteWindow;
     view.icon = anchor;
     view.dpi = GetDpiForWindow(pad);
-    if (!view.dpi)
-        view.dpi = 96;
+    if (!view.dpi) view.dpi = 96;
     if (!powerWindow)
         SetWindowTextW(view.h, page != MenuPage::Settings ? L"BrightWheel power" : L"BrightWheel settings");
     liteActive = &view;
@@ -340,10 +312,7 @@ int liteTrack(RECT anchor, MenuPage page = MenuPage::Settings) {
     if (GetCapture() == view.h)
         ReleaseCapture();
     // Only a vertical wheel action over the icon immediately resumes hover.
-    if (!menuUp || !session.wheel) {
-        if (pad) ShowWindow(pad, SW_HIDE);
-        if (meter && IsWindowVisible(meter)) ShowWindow(meter, SW_HIDE);
-    }
+    if (!menuUp || !session.wheel) hideHover();
     KillTimer(view.h, 1);
     // Hiding without activation can leave keyboard focus on an invisible window.
     ShowWindow(view.h, SW_HIDE);

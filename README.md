@@ -34,7 +34,7 @@ For external monitors, enable **DDC/CI** in the monitor's own menu.
 
 ## Low-RAM design
 
-With Flux on, BrightWheel settled at **40 KiB of private RAM before use** and **64 KiB after scrolling and opening both menus** on our test laptop. Median peak private commit was **1.38 MiB**.
+With Flux on, the installed app used **40 KiB of private RAM** 5.6 seconds after launch on our test laptop. A [separate replay](dev/ENGINEERING.md#opening-display-settings) peaked at **700 KiB** for BrightWheel and its Display settings helper together.
 
 | Windows 11 app | Idle (KiB) | Idle vs. BrightWheel | Peak (KiB) | Peak vs. BrightWheel |
 | --- | ---: | ---: | ---: | ---: |
